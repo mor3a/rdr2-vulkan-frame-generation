@@ -54,7 +54,7 @@ public:
       ID3D12GraphicsCommandList* list,const sl::Constants& slConstants){
     if(!IsDLSS())return xess_.TagFrame(id,c,tags,count,list);
     if(count!=3)return false;
-    return dlss_.TagFrame(list,id,slConstants,tags[0].pResource,tags[1].pResource,tags[2].pResource,
+    return dlss_.TagFrame(list,id,slConstants,Cfg().nativeHudProtection?tags[0].pResource:nullptr,tags[1].pResource,tags[2].pResource,
       tags[0].resourceSize.x,tags[0].resourceSize.y,tags[1].resourceSize.x,tags[1].resourceSize.y);
   }
   HRESULT Present(UINT interval,UINT flags){return IsDLSS()?dlss_.Present(interval,flags):xess_.Present(interval,flags);}

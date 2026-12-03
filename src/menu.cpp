@@ -901,6 +901,10 @@ void MenuBuildUI(){
         static bool menuDetection=ReadFullscreenMenuDetection();
         if(ImGui::Checkbox("Pause FG on detected fullscreen menus",&menuDetection))SaveExperimentSetting("FullscreenMenuDetection",menuDetection?"1":"0");
         if(ImGui::IsItemHovered())ImGui::SetTooltip("NVIDIA Streamline's fullscreen-menu detector. Off by default because it can false-positive in very dark scenes/caves and dark cutscene transitions; the mod already pauses FG in menus when DLSS-SR stops. Press Restart FG to apply.");
+        static bool hudProtection=ReadStabilityOption("NativeHUDProtection",true);
+        if(ImGui::Checkbox("DLSS-G HUD protection (HUD-less)",&hudProtection))SaveStabilityOption("NativeHUDProtection",hudProtection);
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("Sends a pre-HUD snapshot to DLSS-G to keep HUD sharp.\nDisable if screen corners or parts of the image look stuck at base FPS (requires game restart).");
+        if(hudProtection!=Cfg().nativeHudProtection)SmallNote("Restart the game to apply the HUD protection setting.");
         float mvecTest=MvecTestScale();
         ImGui::SetNextItemWidth(160*menuScale);
         if(ImGui::SliderFloat("Motion scale test",&mvecTest,.25f,3.f,"%.2f"))SetMvecTestScale(mvecTest);
@@ -999,7 +1003,7 @@ void MenuBuildUI(){
         if(ImGui::Combo("Style",&nr.style,styles,3))nrChanged=true;
         ImGui::SetNextItemWidth(comboW);
         if(ImGui::Combo("DLSS 5 resolution scale",&nr.scaleMode,scaleModes,6))nrChanged=true;
-        if(ImGui::IsItemHovered())ImGui::SetTooltip("Uses DLSS 5's native internal scaling (DLSSNR.ScalingRatio) with built-in guided upsampling\nfor sharper full-resolution output.\nQuality (67%%) or Balanced (58%%) cuts DLSS 5 GPU time and VRAM by ~55-66%%.");
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("Runs the DLSS 5 neural network at a lower internal resolution while compositing at full resolution.\nQuality (67%%) or Balanced (58%%) cuts DLSS 5 GPU time and VRAM by ~55-66%%.");
         static float draftWorkingScale=-1.0f;
         if(draftWorkingScale<0.50f || !ImGui::IsAnyItemActive())draftWorkingScale=nr.workingScale;
         ImGui::SetNextItemWidth(160*menuScale);

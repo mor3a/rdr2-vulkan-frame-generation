@@ -29,6 +29,7 @@ struct Snapshot {
   size_t lastRecorded{};
   size_t lastSubmitted{};
   bool hasSubmitted=false;
+  uint32_t passCount{0};
 };
 struct Chain {
   VkDevice device{};VkPhysicalDevice physical{};PFN_vkGetDeviceProcAddr get{};
@@ -92,6 +93,11 @@ bool Record(VkCommandBuffer cmd,VkImageView view,VkImageLayout layout,VkExtent2D
     for(auto& s:c.slots){if(s.source!=v->second.image)continue;
       if((c.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && (c.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
         DlssNrApplyFinishedPicture(cmd,s.source,view,c.format,layout,c.extent.width,c.extent.height);
+      ++s.passCount;
+      if(s.passCount==2){
+        static bool loggedMultiPass=false;
+        if(!loggedMultiPass){loggedMultiPass=true;Log("Native HUD diagnostic: multiple LOAD_OP_LOAD passes (%u) on swapchain image per frame",s.passCount);}
+      }
       if(Rt().fgUserOff.load(std::memory_order_relaxed) || !c.usable || !history.Record(Id(cmd),Id(s.source)))return false;
       const size_t ringIdx=s.hasSubmitted?((s.lastSubmitted+1)%kHudRing):0;
       auto& dst=s.ring[ringIdx];
@@ -160,6 +166,7 @@ void NativeHudAcquire(VkSwapchainKHR sc,uint32_t index){
     auto c=chains.find(sc);
     if(c!=chains.end() && index<c->second.slots.size()){
       acquiredImage=c->second.slots[index].source;
+      c->second.slots[index].passCount=0;
       if(NativeHudEnabled())history.Acquire(Id(acquiredImage));
     }
   }
@@ -181,7 +188,7 @@ void NativeHudReset(){
   {
     std::lock_guard<std::mutex> l(mutex);
     history.Reset();
-    for(auto& kv:chains){kv.second.hudTagSessionActive=false;for(auto& s:kv.second.slots){s.lastRecorded=s.lastSubmitted=0;s.hasSubmitted=false;for(auto& r:s.ring)r.populated=false;}}
+    for(auto& kv:chains){kv.second.hudTagSessionActive=false;for(auto& s:kv.second.slots){s.lastRecorded=s.lastSubmitted=0;s.hasSubmitted=false;s.passCount=0;for(auto& r:s.ring)r.populated=false;}}
   }
   DlssNrFinishedResetImages();
 }
@@ -203,6 +210,10 @@ void NativeHudTag(const VkPresentInfoKHR* pi,sl::FrameToken& frame,uint32_t toke
           // while DLSS-G is active, or Streamline destroys & recreates NGX (~250ms stall).
           if(s.hasSubmitted && s.ring[s.lastSubmitted].image && s.ring[s.lastSubmitted].populated)selected=&s.ring[s.lastSubmitted];
           else{for(const auto& other:chain.slots)if(other.hasSubmitted && other.ring[other.lastSubmitted].image && other.ring[other.lastSubmitted].populated){selected=&other.ring[other.lastSubmitted];break;}}
+          if(selected){
+            static unsigned staleFallbacks=0;
+            if(++staleFallbacks<=5 || staleFallbacks%300==0)Log("Native HUD-less stale fallback used: count=%u token=%u",staleFallbacks,token);
+          }
         }else if(!generationActive || userOff){
           chain.hudTagSessionActive=false;
         }

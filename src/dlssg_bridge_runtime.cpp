@@ -200,18 +200,23 @@ bool Runtime::Marker(uint64_t id,uint32_t marker){
 bool Runtime::TagFrame(ID3D12GraphicsCommandList* list,uint64_t id,const sl::Constants& constants,
     ID3D12Resource* hudless,ID3D12Resource* depth,ID3D12Resource* mvec,
     uint32_t cw,uint32_t ch,uint32_t iw,uint32_t ih,D3D12_RESOURCE_STATES resourceState){
-  if(!swapchain_ || !list || !hudless || !depth || !mvec || !cw || !ch || !iw || !ih || tagged_)
+  if(!swapchain_ || !list || !depth || !mvec || !iw || !ih || (hudless && (!cw || !ch)) || tagged_)
     return Fail("TagFrame/arguments",E_INVALIDARG);
   if(list->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT)
     return Fail("TagFrame/command-list-type",E_INVALIDARG);
-  const auto colorDesc=hudless->GetDesc(),depthDesc=depth->GetDesc(),motionDesc=mvec->GetDesc();
-  if(colorDesc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-      depthDesc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+  const auto depthDesc=depth->GetDesc(),motionDesc=mvec->GetDesc();
+  if(depthDesc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
       motionDesc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-      colorDesc.Width<cw || colorDesc.Height<ch || depthDesc.Width<iw || depthDesc.Height<ih ||
-      motionDesc.Width<iw || motionDesc.Height<ih || colorDesc.SampleDesc.Count!=1 ||
+      depthDesc.Width<iw || depthDesc.Height<ih ||
+      motionDesc.Width<iw || motionDesc.Height<ih ||
       depthDesc.SampleDesc.Count!=1 || motionDesc.SampleDesc.Count!=1)
     return Fail("TagFrame/resource-dimensions",E_INVALIDARG);
+  if(hudless){
+    const auto colorDesc=hudless->GetDesc();
+    if(colorDesc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        colorDesc.Width<cw || colorDesc.Height<ch || colorDesc.SampleDesc.Count!=1)
+      return Fail("TagFrame/resource-dimensions",E_INVALIDARG);
+  }
   auto* frame=GetFrame(id,true);if(!frame)return false;
   if(frame->constants)return Fail("TagFrame/duplicate-constants",E_INVALIDARG);
   if(!Check("slSetConstants",constants_(constants,*frame->token,viewport_)))return false;
@@ -222,7 +227,8 @@ bool Runtime::TagFrame(ID3D12GraphicsCommandList* list,uint64_t id,const sl::Con
     {sl::ResourceType::eTex2d,mvec,static_cast<uint32_t>(resourceState)}};
   sl::Extent colorExtent{0,0,cw,ch},inputExtent{0,0,iw,ih};
   sl::ResourceTag tags[]={
-    {&resources[0],sl::kBufferTypeHUDLessColor,sl::ResourceLifecycle::eOnlyValidNow,&colorExtent},
+    hudless ? sl::ResourceTag(&resources[0],sl::kBufferTypeHUDLessColor,sl::ResourceLifecycle::eOnlyValidNow,&colorExtent)
+            : sl::ResourceTag(nullptr,sl::kBufferTypeHUDLessColor,sl::ResourceLifecycle::eValidUntilPresent),
     {&resources[1],sl::kBufferTypeDepth,sl::ResourceLifecycle::eOnlyValidNow,&inputExtent},
     {&resources[2],sl::kBufferTypeMotionVectors,sl::ResourceLifecycle::eOnlyValidNow,&inputExtent}};
   if(!Check("slSetTagForFrame",tags_(*frame->token,viewport_,tags,3,reinterpret_cast<sl::CommandBuffer*>(list))))return false;
