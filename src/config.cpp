@@ -44,7 +44,7 @@ void SaveDepthSeparation(float value){
   WritePrivateProfileStringA("fgvk","DepthSeparation",text,path);g_rt.depthSeparation=value;
   Log("Experimental depth separation changed to %.2f (NVIDIA linear-depth heuristic)",value);
 }
-int ReadDLSSGPreset(){char path[MAX_PATH]{};IniPath(path,sizeof(path));int v=GetPrivateProfileIntA("fgvk","DLSSGPreset",3,path);return v>=0 && v<=3?v:0;}
+int ReadDLSSGPreset(){char path[MAX_PATH]{};IniPath(path,sizeof(path));int v=GetPrivateProfileIntA("fgvk","DLSSGPreset",1,path);return v>=0 && v<=3?v:0;}
 void SaveDLSSGPreset(int value){char path[MAX_PATH]{},text[16]{};IniPath(path,sizeof(path));snprintf(text,sizeof(text),"%d",value);WritePrivateProfileStringA("fgvk","DLSSGPreset",text,path);}
 // Multiplies only the scale sent to DLSS-G, to compare motion magnitude in game.
 static std::atomic<float> g_mvecTestScale{0.f};
@@ -344,6 +344,8 @@ static void WriteDefaults(const char* path){
     "ConfigVersion=2\nDebugLogging=0\nMenuKey=0x2D\nShowFPS=1\nFPSScale=1.00\n"
     "; Generated frames per real frame: 1 = x2 through 5 = x6 (clamped to what the GPU supports)\n"
     "DLSSGFrames=1\n"
+    "; DLSS-G preset: 0=profile/default, 1=A (Quality), 2=B, 3=C (Fast / Lite)\n"
+    "DLSSGPreset=1\n"
     "; Native Reflex: 1 = low latency, 2 = low latency + boost\n"
     "ReflexMode=1\n"
     "; Native Vulkan SDK wait: 0 = default, 1 = enable; restart the game after changes\n"

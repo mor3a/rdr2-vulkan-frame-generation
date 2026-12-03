@@ -815,9 +815,10 @@ void MenuBuildUI(){
       static PresetSelection presetSelection(ReadDLSSGPreset());
       presetSelection.Applied(Rt().appliedPreset.load());
       int requestedPreset=presetSelection.Saved();
-      const char* presetChoices[]={"NVIDIA profile / default","Preset A","Preset B","Preset C"};
+      const char* presetChoices[]={"NVIDIA profile / default","Preset A (Quality)","Preset B","Preset C (Fast / Lite)"};
       ImGui::SetNextItemWidth((std::min)(310*menuScale,ImGui::GetContentRegionAvail().x*.68f));
       if(ImGui::Combo("Preset",&requestedPreset,presetChoices,4)){SaveDLSSGPreset(requestedPreset);presetSelection.Save(requestedPreset);}
+      if(ImGui::IsItemHovered())ImGui::SetTooltip("Preset A gives the cleanest foliage, wires and screen edges.\nPreset C (FG Lite) trades foliage/edge quality for lower GPU overhead.");
       if(presetSelection.Pending()){ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(1.f,.76f,.3f,1.f));ImGui::TextWrapped(TuringUnlock040LoadedPreset()>=0?"Preset saved. Restart the game to apply this preset.":"Preset saved. Restart FG below to apply; confirm effective preset in the feedback below.");ImGui::PopStyleColor();}
     }
     const int modeCount=fsr?1:int((std::min)(xess?3u:IsDX12Bridge(Cfg().provider)?32u:5u,(std::max)(1u,maximum.load())));

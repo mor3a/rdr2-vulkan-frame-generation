@@ -11,17 +11,17 @@ inline float ComputeLowFpsFactor(float frameMs) {
 }
 
 inline float EffectiveDepthSeparation(float userDepthSep, float frameMs) {
-  const float factor = ComputeLowFpsFactor(frameMs);
-  if (factor <= 0.0f) return userDepthSep;
-  constexpr float kLowFpsMinSep = 55.0f;
-  const float extra = (std::max)(0.0f, kLowFpsMinSep - userDepthSep);
-  return userDepthSep + factor * extra;
+  (void)frameMs;
+  return userDepthSep;
 }
 
 inline bool ShouldRunDerivedCamera(CameraSource source, bool audit, float frameMs, bool currentlyActive) {
-  (void)frameMs;
-  (void)currentlyActive;
-  return source == CameraSource::Derived || audit;
+  if (source == CameraSource::Derived || audit) return true;
+  if (source == CameraSource::Sampled) return false;
+  // CameraSource::Neutral: auto-enable non-blocking derived camera motion below ~45 FPS
+  // with hysteresis keeping it active below ~55 FPS, turning off cleanly at high FPS.
+  if (currentlyActive) return frameMs > 18.0f;
+  return frameMs >= 22.0f;
 }
 
 } // namespace fgvk
