@@ -48,6 +48,7 @@ enum class FSRUpscaler { Game, Latest, FSR3 };
 enum class GameUpscaler { Auto, DLSS, FSR };
 bool OnlyAmdGraphics();
 bool IsGtxGraphics();
+bool IsRtx30Graphics();
 bool SimulateAmd();   // hidden INI SimulateAMD=1: AMD-only paths on an NVIDIA PC (developer test)
 GameUpscaler ReadGameUpscaler();
 void SaveGameUpscaler(GameUpscaler value);   // also applies live

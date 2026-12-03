@@ -418,6 +418,8 @@ struct GpuInventory {
   bool amd=false;
   bool nvidia=false;
   bool rtx=false;
+  bool rtx30=false;
+  bool rtx40Plus=false;
   bool enumerated=false;
 };
 // Enumerate active display adapters from HKLM\HARDWARE\DEVICEMAP\VIDEO (pure registry
@@ -461,12 +463,15 @@ static GpuInventory ProbePciDisplayAdapters(){
             if(isAmd)inv.amd=true;
             if(isNvidia){
               inv.nvidia=true;
+              auto checkWide=[&](const wchar_t* s){
+                if(ContainsWideI(s,L"RTX"))inv.rtx=true;
+                if(ContainsWideI(s,L"RTX 30"))inv.rtx30=true;
+                if(ContainsWideI(s,L"RTX 40") || ContainsWideI(s,L"RTX 50"))inv.rtx40Plus=true;
+              };
               wchar_t desc[256]{};
-              if((ReadRegWideText(adapterKey,L"DriverDesc",desc,256) && ContainsWideI(desc,L"RTX")) ||
-                 (ReadRegWideText(adapterKey,L"HardwareInformation.AdapterString",desc,256) && ContainsWideI(desc,L"RTX")) ||
-                 (ReadRegWideText(adapterKey,L"HardwareInformation.ChipType",desc,256) && ContainsWideI(desc,L"RTX"))){
-                inv.rtx=true;
-              }
+              if(ReadRegWideText(adapterKey,L"DriverDesc",desc,256))checkWide(desc);
+              if(ReadRegWideText(adapterKey,L"HardwareInformation.AdapterString",desc,256))checkWide(desc);
+              if(ReadRegWideText(adapterKey,L"HardwareInformation.ChipType",desc,256))checkWide(desc);
             }
           }
         }
@@ -480,6 +485,8 @@ static GpuInventory ProbePciDisplayAdapters(){
         if(strstr(device.DeviceID,"VEN_10DE")){
           inv.nvidia=true;
           if(ContainsAsciiI(device.DeviceString,"RTX"))inv.rtx=true;
+          if(ContainsAsciiI(device.DeviceString,"RTX 30"))inv.rtx30=true;
+          if(ContainsAsciiI(device.DeviceString,"RTX 40") || ContainsAsciiI(device.DeviceString,"RTX 50"))inv.rtx40Plus=true;
         }
         if(strstr(device.DeviceID,"VEN_1002"))inv.amd=true;
         device=DISPLAY_DEVICEA{};device.cb=sizeof(device);
@@ -499,6 +506,11 @@ bool IsGtxGraphics(){
   if(SimulateAmd())return false;
   const auto g=ProbePciDisplayAdapters();
   return g.nvidia && !g.rtx;
+}
+bool IsRtx30Graphics(){
+  if(SimulateAmd())return false;
+  const auto g=ProbePciDisplayAdapters();
+  return g.nvidia && g.rtx30 && !g.rtx40Plus;
 }
 void LoadConfig(){
   char path[MAX_PATH]; IniPath(path,sizeof(path));
@@ -530,6 +542,11 @@ void LoadConfig(){
     c.nativeDLSSGBackend=false;
     if(c.provider==FGProvider::DLSSG)c.provider=FGProvider::DLSSGBridge;
     Log("RTX 20 opt-in: DLSS-G uses the D3D12 FG bridge; game renderer remains Vulkan");
+  }
+  if(IsRtx30Graphics()){
+    c.nativeDLSSGBackend=false;
+    if(c.provider==FGProvider::DLSSG)c.provider=FGProvider::DLSSGBridge;
+    Log("RTX 30 detected: DLSS-G uses the D3D12 FG bridge (dlssg_for_sm86 0.4.0); game renderer remains Vulkan");
   }
   if(!SimulateAmd() && !OnlyAmdGraphics() && !IsGtxGraphics() && GetPrivateProfileIntA("fgvk","AMDAutoSetup",0,path)!=0){
     WritePrivateProfileStringA("fgvk","AMDAutoSetup","0",path);

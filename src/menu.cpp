@@ -696,7 +696,7 @@ void MenuBuildUI(){
     const char* providers[]={"DLSS-G","XeSS FG","FSR FG","ANR FG","Off"};
     const bool fsr=IsNativeFsr(ActiveProvider()),anr=IsNativeAnr(ActiveProvider()),legacy=ActiveProvider()==FGProvider::DLSSG;
     static bool useDlssgBridge=!Cfg().nativeDLSSGBackend;
-    const bool wantNativeDLSSG=!useDlssgBridge && !Cfg().experimentalRTX20;
+    const bool wantNativeDLSSG=!useDlssgBridge && !Cfg().experimentalRTX20 && !IsRtx30Graphics();
     auto providerAt=[&](int index){return index==1?FGProvider::XeSS:index==2?FGProvider::FSR3:index==3?FGProvider::ANR:(wantNativeDLSSG?FGProvider::DLSSG:FGProvider::DLSSGBridge);};
     const int currentProvider=xess?1:fsr?2:anr?3:0;int selection=!enabled?4:nextProvider;
     // Native DLSS-G, native FSR FG, and native ANR FG own the game's Vulkan device from startup.
@@ -706,7 +706,7 @@ void MenuBuildUI(){
         SaveStabilityOption("XeSSTensorCores",tensorEnabled);
       if(tensorEnabled!=Cfg().xessTensorCores)SmallNote("Restart the game to apply XeFG Tensor Cores.");
     }
-    if(nextProvider==0 && !OnlyAmdGraphics() && !IsGtxGraphics() && !Cfg().experimentalRTX20){
+    if(nextProvider==0 && !OnlyAmdGraphics() && !IsGtxGraphics() && !Cfg().experimentalRTX20 && !IsRtx30Graphics()){
       if(ImGui::Checkbox("Use DX12 Bridge for DLSS-G",&useDlssgBridge)){
         SaveDLSSGBackend(!useDlssgBridge);
         SaveNextProvider(useDlssgBridge?FGProvider::DLSSGBridge:FGProvider::DLSSG);
