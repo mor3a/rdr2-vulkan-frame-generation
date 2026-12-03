@@ -504,21 +504,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_CreateSwapchainKHR(
   xess_bridge::AllQueuesGuard queueGuard(IsDX12Bridge(Cfg().provider));
   VkSwapchainCreateInfoKHR stableCreate{};
   const bool nativeVrrFifo = Cfg().provider==FGProvider::DLSSG && Rt().vrrMode.load(std::memory_order_relaxed);
-  if(ci && (Cfg().antiTearing || nativeVrrFifo)){stableCreate=*ci;stableCreate.presentMode=VK_PRESENT_MODE_FIFO_KHR;ci=&stableCreate;Log("%s: FIFO presentation selected for swapchain creation",Cfg().antiTearing?"Anti-tearing":"VRR compatibility (DLSS-G)");}
-  else if(ci && Cfg().provider==FGProvider::DLSSG && ci->presentMode==VK_PRESENT_MODE_IMMEDIATE_KHR){
-    Reentry guard;
-    auto getModes=(PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)LoaderFn("vkGetPhysicalDeviceSurfacePresentModesKHR");
-    uint32_t modeCount=0;
-    if(getModes && getModes(gPhysicalDevice,ci->surface,&modeCount,nullptr)==VK_SUCCESS && modeCount){
-      std::vector<VkPresentModeKHR> modes(modeCount);
-      if(getModes(gPhysicalDevice,ci->surface,&modeCount,modes.data())==VK_SUCCESS){
-        for(auto m:modes)if(m==VK_PRESENT_MODE_MAILBOX_KHR){
-          stableCreate=*ci;stableCreate.presentMode=VK_PRESENT_MODE_MAILBOX_KHR;ci=&stableCreate;
-          Log("Native DLSS-G: upgraded IMMEDIATE swapchain to MAILBOX for tear-free pacing");
-          break;
-        }
-      }
-    }
+  const bool nativeRtx30MailboxToFifo = Cfg().provider==FGProvider::DLSSG && ci && ci->presentMode==VK_PRESENT_MODE_MAILBOX_KHR && GPUFamily()==GpuFamily::RTX30;
+  if(ci && (Cfg().antiTearing || nativeVrrFifo || nativeRtx30MailboxToFifo)){
+    stableCreate=*ci;
+    stableCreate.presentMode=VK_PRESENT_MODE_FIFO_KHR;
+    ci=&stableCreate;
+    Log("%s: FIFO presentation selected for swapchain creation",
+        Cfg().antiTearing?"Anti-tearing":(nativeVrrFifo?"VRR compatibility (DLSS-G)":"Native DLSS-G (RTX 30 MAILBOX avoidance)"));
   }
   else if(ci && Cfg().provider!=FGProvider::DLSSG && Rt().vrrMode.load(std::memory_order_relaxed) && ci->presentMode==VK_PRESENT_MODE_MAILBOX_KHR){
     Reentry guard;

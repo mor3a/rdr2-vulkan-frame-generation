@@ -144,7 +144,17 @@ bool LoadAmpereUnlock(){
   const ULONGLONG started=GetTickCount64();
   ready=loaded && loaded() && waitStartup && waitStartup(15000);
   if(!ready)RuntimeErrors::ReportError(RuntimeErrors::Code::UnlockInit,"Bundled MFG startup exports were missing or preparation did not complete");
-  else {RuntimeErrors::ClearError(RuntimeErrors::Code::UnlockInit);SetCoreIntervalTracing(Cfg().intervalLogging);}
+  else {
+    RuntimeErrors::ClearError(RuntimeErrors::Code::UnlockInit);
+    SetCoreIntervalTracing(Cfg().intervalLogging);
+    using SetPreset=BOOL(WINAPI*)(uint32_t);
+    if(auto setPreset=reinterpret_cast<SetPreset>(GetProcAddress(core,"MfgUnlockSetPreset"))){
+      const uint32_t preset=uint32_t(ReadDLSSGPreset());
+      const BOOL applied=setPreset(preset);
+      if(applied)Rt().appliedPreset=int(preset);
+      Log("Bundled MFG startup preset=%u applied=%d",preset,(int)applied);
+    }
+  }
   Log("Private unlock startup prepared=%d waitMs=%llu; provider validation remains separate",(int)ready,(unsigned long long)(GetTickCount64()-started));
   AcquireSRWLockExclusive(&g_lock);g_unlock=ready?(ada?Unlock::AdaLoaded:turing?Unlock::TuringLoaded:Unlock::Loaded):failedState;ReleaseSRWLockExclusive(&g_lock);
   Log("Bundled MFG core attached=%d; provider readiness not established; turing=%d ada=%d nativeFallback=%d",(int)ready,(int)turing,(int)ada,(int)(ada&&!ready));
