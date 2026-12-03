@@ -1200,6 +1200,8 @@ static FARPROC WINAPI h_EarlyNgxGetProc(HMODULE module,LPCSTR name){
     if(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                           reinterpret_cast<LPCWSTR>(_ReturnAddress()),&callerMod) && callerMod){
       if(callerMod==selfMod || callerMod==GetModuleHandleW(L"RTX40MFGCore.dll") ||
+         callerMod==GetModuleHandleW(L"sm86_backend.dll") ||
+         g_realGetProc(callerMod,"DlssgProxy_Role")!=nullptr ||
          callerMod==GetModuleHandleW(L"sl.common.dll") || callerMod==GetModuleHandleW(L"sl.dlss_g.dll"))
         return original;
     }
@@ -1515,9 +1517,9 @@ void NgxProbeTick(){
     p_GetI=(PFN_NgxGetI)resolve(m,"NVSDK_NGX_Parameter_GetI");
     return true; });
   if(!p_GetVoidPointer || !p_GetF || !p_GetI || !p_GetUI)return;
-  if(GetModuleHandleW(L"RTX40MFGCore.dll") && g_realGetProc){
+  if((GetModuleHandleW(L"RTX40MFGCore.dll") || GetModuleHandleW(L"sm86_backend.dll")) && g_realGetProc){
     g_hooked=true;
-    Log("NGX hooks: preserved RTX40MFGCore entry detours on %S via early GetProcAddress routing (eval=%p create=%p getters=%p/%p/%p)",
+    Log("NGX hooks: preserved unlock entry detours on %S via early GetProcAddress routing (eval=%p create=%p getters=%p/%p/%p)",
         foundName?foundName:L"?",(void*)o_NgxEvaluate,(void*)o_NgxCreateFeature,
         (void*)p_GetVoidPointer,(void*)p_GetF,(void*)p_GetUI);
     return;

@@ -818,7 +818,7 @@ void MenuBuildUI(){
       const char* presetChoices[]={"NVIDIA profile / default","Preset A","Preset B","Preset C"};
       ImGui::SetNextItemWidth((std::min)(310*menuScale,ImGui::GetContentRegionAvail().x*.68f));
       if(ImGui::Combo("Preset",&requestedPreset,presetChoices,4)){SaveDLSSGPreset(requestedPreset);presetSelection.Save(requestedPreset);}
-      if(presetSelection.Pending()){ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(1.f,.76f,.3f,1.f));ImGui::TextWrapped(TuringUnlock040LoadedPreset()>=0?"Preset saved. Restart the game to apply this RTX 20 preset.":"Preset saved. Restart FG below to apply; confirm effective preset in the feedback below.");ImGui::PopStyleColor();}
+      if(presetSelection.Pending()){ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(1.f,.76f,.3f,1.f));ImGui::TextWrapped(TuringUnlock040LoadedPreset()>=0?"Preset saved. Restart the game to apply this preset.":"Preset saved. Restart FG below to apply; confirm effective preset in the feedback below.");ImGui::PopStyleColor();}
     }
     const int modeCount=fsr?1:int((std::min)(xess?3u:IsDX12Bridge(Cfg().provider)?32u:5u,(std::max)(1u,maximum.load())));
     mode=(std::max)(0,(std::min)(mode,modeCount-1));

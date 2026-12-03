@@ -55,9 +55,12 @@ bool LoadTuringUnlock040(const wchar_t* directory,char* error,size_t capacity,un
  CloseHandle(modules);
  if(duplicate){snprintf(error,capacity,"Another DLSSG SM86 proxy is already loaded; remove duplicate unlock proxies before using the RTX 20 package");return false;}
  const wchar_t* presets[]={L"Auto",L"A",L"B",L"C"};
- if(preset>3 || !WritePrivateProfileStringW(L"DLSSG",L"Preset",presets[preset],(std::wstring(directory)+L"\\dlssg_sm86.ini").c_str())){
-  snprintf(error,capacity,"RTX 20 unlock preset configuration could not be prepared");return false;
+ if(preset>3){
+  snprintf(error,capacity,"DLSS-G SM86 unlock preset out of range");return false;
  }
+ const std::wstring iniPath=std::wstring(directory)+L"\\dlssg_sm86.ini";
+ const BOOL wrote=WritePrivateProfileStringW(L"DLSSG",L"Preset",presets[preset],iniPath.c_str());
+ const int effectivePreset=wrote?int(preset):0;
  // Arm architecture compatibility before Streamline can reject its DLSS-G plugin.
  // Both libraries remain resident; unloading live loader/NGX hooks is unsupported.
  if(!LoadLibraryExW(L"nvapi64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32)){
@@ -68,7 +71,7 @@ bool LoadTuringUnlock040(const wchar_t* directory,char* error,size_t capacity,un
  if(!GetProcAddress(proxy,"DlssgProxy_Name") || !GetProcAddress(proxy,"DlssgProxy_Role")){
   snprintf(error,capacity,"RTX 20 unlock proxy identity exports missing");return false;
  }
- loadedPreset.store(int(preset),std::memory_order_release);
+ loadedPreset.store(effectivePreset,std::memory_order_release);
  return true; // Provider support and creation are validated separately by Streamline.
 }
 }

@@ -89,7 +89,7 @@ bool ExperimentalTuringEnabled() {
 const char* GPUUnlockStatus() {
   AcquireSRWLockShared(&g_lock); Unlock state=g_unlock; ReleaseSRWLockShared(&g_lock);
   switch (state) {
-    case Unlock::Loaded: return "RTX 30 unlock loaded";
+    case Unlock::Loaded: return "RTX 30 unlock 0.4.0 loaded";
     case Unlock::TuringLoaded: return "RTX 20 unlock 0.4.0 loaded; D3D12 bridge; provider validation pending";
     case Unlock::AdaLoaded: return "RTX 40 MFG core loaded; multiplier capacity is provider-reported";
     case Unlock::Failed: return "RTX 30 unlock failed";
@@ -109,16 +109,17 @@ bool LoadAmpereUnlock(){
   if(attempted)return ready || GPUFamily()==GpuFamily::RTX40;attempted=true;
   const GpuFamily family=GPUFamily();
   const bool turing=family==GpuFamily::RTX20;
+  const bool ampere=family==GpuFamily::RTX30;
   const bool ada=family==GpuFamily::RTX40;
   if(turing && !ExperimentalTuringEnabled()){
     AcquireSRWLockExclusive(&g_lock);g_unlock=Unlock::Unsupported;ReleaseSRWLockExclusive(&g_lock);
     Log("RTX 20/Turing detected; RTX 20 D3D12 unlock route disabled (set EnableExperimentalRTX20=1 to opt in)");return false;
   }
   if(family==GpuFamily::RTX50){ready=true;AcquireSRWLockExclusive(&g_lock);g_unlock=Unlock::Native;ReleaseSRWLockExclusive(&g_lock);Log("RTX 50 detected; native DLSS-G/MFG path; multiplier capacity will be queried from the provider");return true;}
-  if(family!=GpuFamily::RTX30 && !turing && !ada){AcquireSRWLockExclusive(&g_lock);g_unlock=Unlock::UnsupportedDevice;ReleaseSRWLockExclusive(&g_lock);Log("GPU family not recognized as RTX 30/40/50 or opted-in RTX 20; refusing private unlock");return false;}
+  if(!ampere && !turing && !ada){AcquireSRWLockExclusive(&g_lock);g_unlock=Unlock::UnsupportedDevice;ReleaseSRWLockExclusive(&g_lock);Log("GPU family not recognized as RTX 30/40/50 or opted-in RTX 20; refusing private unlock");return false;}
   if(ada)Log("RTX 40 detected; loading bundled Ada-capable MFG core before Streamline init (native FG alone is limited to 2x)");
   const auto failedState=ada?Unlock::AdaFailedNative:turing?Unlock::TuringFailed:Unlock::Failed;
-  if(GetModuleHandleW(L"RTX40MFGCore.dll")){
+  if(GetModuleHandleW(L"RTX40MFGCore.dll") || GetModuleHandleW(L"sm86_backend.dll")){
     RuntimeErrors::ReportError(RuntimeErrors::Code::UnlockInit,"An MFG core was already loaded; refusing conflicting unlock stacks");Log("An MFG core is already loaded; refusing two unlock stacks");AcquireSRWLockExclusive(&g_lock);g_unlock=failedState;ReleaseSRWLockExclusive(&g_lock);return ada;
   }
   HMODULE self{};GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -127,13 +128,17 @@ bool LoadAmpereUnlock(){
   wchar_t* slash=wcsrchr(path,L'\\');if(!slash){AcquireSRWLockExclusive(&g_lock);g_unlock=failedState;ReleaseSRWLockExclusive(&g_lock);return ada;}*(slash+1)=0;
   wchar_t full[MAX_PATH]{};swprintf(full,MAX_PATH,L"%sRDR2VulkanFG\\Ampere\\RTX40MFGCore.dll",path);
   if(GetFileAttributesW(full)==INVALID_FILE_ATTRIBUTES)swprintf(full,MAX_PATH,L"%sRDR2VulkanFG\\Core\\RTX40MFGCore.dll",path);
-  if(turing){
+  if(turing || ampere){
     wchar_t directory[MAX_PATH]{};swprintf(directory,MAX_PATH,L"%sRDR2VulkanFG\\Core\\RTX20",path);
     char error[320]{};
     ready=LoadTuringUnlock040(directory,error,sizeof(error),unsigned(ReadDLSSGPreset()));
     if(!ready){RuntimeErrors::ReportError(RuntimeErrors::Code::UnlockInit,error,(int)GetLastError());Log("%s",error);}
-    else{RuntimeErrors::ClearError(RuntimeErrors::Code::UnlockInit);Log("RTX 20 unlock prepared: dlssg_for_sm86 0.4.0 (6f047bd), exact kernels, SR untouched; D3D12 bridge; provider creation remains separate");}
-    AcquireSRWLockExclusive(&g_lock);g_unlock=ready?Unlock::TuringLoaded:Unlock::TuringFailed;ReleaseSRWLockExclusive(&g_lock);
+    else{
+      RuntimeErrors::ClearError(RuntimeErrors::Code::UnlockInit);
+      if(TuringUnlock040LoadedPreset()>=0)Rt().appliedPreset=TuringUnlock040LoadedPreset();
+      Log("%s",turing?"RTX 20 unlock prepared: dlssg_for_sm86 0.4.0 (6f047bd), exact kernels, SR untouched; D3D12 bridge; provider creation remains separate":"RTX 30 unlock prepared: dlssg_for_sm86 0.4.0 (6f047bd), exact sm_86 kernels, SR untouched; provider creation remains separate");
+    }
+    AcquireSRWLockExclusive(&g_lock);g_unlock=ready?(turing?Unlock::TuringLoaded:Unlock::Loaded):failedState;ReleaseSRWLockExclusive(&g_lock);
     return ready;
   }
   HMODULE core=LoadLibraryExW(full,nullptr,LOAD_WITH_ALTERED_SEARCH_PATH);
