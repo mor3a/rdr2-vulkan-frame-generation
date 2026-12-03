@@ -1,4 +1,5 @@
 #include "native_hud.h"
+#include "frame_probe.h"
 #include "config.h"
 #include "slboot.h"
 #include <cassert>
@@ -40,6 +41,9 @@ struct Token:sl::FrameToken {operator uint32_t()const override{return 42;}} toke
 }
 namespace fgvk {
 bool HasRecentDLSSInput(){return recentSR;}
+bool FrameProbeEnabled(){return false;}
+void FrameProbeRecord(VkCommandBuffer,FrameProbeKind,VkImage,VkImageLayout,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t){}
+bool DlssNrApplyFinishedPicture(VkCommandBuffer,VkImage,VkImageView,VkFormat,VkImageLayout,uint32_t,uint32_t){return false;}
 const Config& Cfg(){return config;}Runtime& Rt(){return runtime;}SlFns& GetSlFns(){return slFns;}
 void Log(const char*,...){}bool DebugLoggingEnabled(){return false;}
 void* LoaderFn(const char* n){if(!strcmp(n,"vkGetPhysicalDeviceMemoryProperties"))return (void*)MockMemProperties;if(!strcmp(n,"vkGetPhysicalDeviceFormatProperties"))return (void*)MockFormat;if(!strcmp(n,"vkGetPhysicalDeviceQueueFamilyProperties"))return (void*)MockQueues;return nullptr;}
@@ -61,19 +65,24 @@ int main(){
  VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};bi.renderPass=pass;bi.framebuffer=fb;bi.renderArea.extent=ci.imageExtent;
  uint32_t index=0;VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};pi.swapchainCount=1;pi.pSwapchains=&sc;pi.pImageIndices=&index;
  NativeHudAcquire(sc,0);begin(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);begin(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);assert(imageCopies==1 && barriers==2 && copiedSource==images[0]);
- NativeHudTag(&pi,token,42);assert(lastTagNull); // copy recorded but not submitted
- NativeHudSubmit(1,&cmd,42);NativeHudTag(&pi,token,42);assert(!lastTagNull && taggedToken==42 && lastResource.native==(void*)copiedDestination && lastResource.view && lastResource.memory && lastResource.nativeFormat==ci.imageFormat && lastResource.state==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
- NativeHudTag(&pi,token,43);assert(lastTagNull);index=1;NativeHudTag(&pi,token,42);assert(lastTagNull);index=0;
- NativeHudAcquire(sc,0);NativeHudTag(&pi,token,42);assert(lastTagNull);NativeHudForget(cmd);
- runtime.fgUserOff=true;begin(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);assert(imageCopies==1);runtime.fgUserOff=false;
- recentSR=false;begin(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);assert(imageCopies==1);recentSR=true;
- bi.renderArea.extent.width=960;begin(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);assert(imageCopies==1);bi.renderArea.extent.width=1920;
- begin(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);assert(imageCopies==2);NativeHudForget(cmd);NativeHudSubmit(1,&cmd,42);NativeHudTag(&pi,token,42);assert(lastTagNull);
- begin(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);NativeHudSubmit(1,&cmd,42);NativeHudTag(&pi,token,42);assert(imageCopies==3 && !lastTagNull);
- failTag=true;NativeHudTag(&pi,token,42);assert(lastTagNull);failTag=false;
- NativeHudDestroy(d,sc);assert(liveImages==0 && liveMemory==0 && liveViews==1);NativeHudTag(&pi,token,42);assert(lastTagNull);
- failAllocation=true;NativeHudRegister(d,pd,sc,&ci,Driver);NativeHudImages(d,sc,2,images);NativeHudAcquire(sc,0);begin(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);assert(imageCopies==3 && liveImages==0 && liveMemory==0);NativeHudTag(&pi,token,42);assert(lastTagNull);NativeHudDestroy(d,sc);
+ NativeHudTag(&pi,token,42,false);assert(lastTagNull); // copy recorded but not submitted
+ NativeHudSubmit(1,&cmd,42);NativeHudTag(&pi,token,42,true);assert(!lastTagNull && taggedToken==42 && lastResource.native==(void*)copiedDestination && lastResource.view && lastResource.memory && lastResource.nativeFormat==ci.imageFormat && lastResource.state==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+ // While FG is active mid-session, a transient token/slot miss retains valid HUD-less extent instead of flipping 0x0.
+ NativeHudTag(&pi,token,43,true);assert(!lastTagNull);index=1;NativeHudTag(&pi,token,42,true);assert(!lastTagNull);index=0;
+ // Outside active FG, mismatch returns null and clears session latch; exact token still matches.
+ NativeHudTag(&pi,token,43,false);assert(lastTagNull);NativeHudTag(&pi,token,42,false);assert(!lastTagNull);
+ NativeHudReset();NativeHudTag(&pi,token,42,true);assert(lastTagNull);
+ NativeHudAcquire(sc,0);runtime.fgUserOff=true;begin(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);assert(imageCopies==1);runtime.fgUserOff=false;
+ // Stale SR activity no longer drops HUD-less recording during hitches or startup settle.
+ recentSR=false;begin(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);assert(imageCopies==2);recentSR=true;
+ NativeHudForget(cmd);
+ bi.renderArea.extent.width=960;begin(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);assert(imageCopies==2);bi.renderArea.extent.width=1920;
+ begin(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);assert(imageCopies==3);NativeHudForget(cmd);NativeHudSubmit(1,&cmd,42);NativeHudTag(&pi,token,42,true);assert(lastTagNull);
+ begin(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);NativeHudSubmit(1,&cmd,42);NativeHudTag(&pi,token,42,true);assert(imageCopies==4 && !lastTagNull);
+ failTag=true;NativeHudTag(&pi,token,42,true);assert(lastTagNull);failTag=false;
+ NativeHudDestroy(d,sc);assert(liveImages==0 && liveMemory==0 && liveViews==1);NativeHudTag(&pi,token,42,true);assert(lastTagNull);
+ failAllocation=true;NativeHudRegister(d,pd,sc,&ci,Driver);NativeHudImages(d,sc,2,images);NativeHudAcquire(sc,0);begin(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);assert(imageCopies==4 && liveImages==0 && liveMemory==0);NativeHudTag(&pi,token,42,true);assert(lastTagNull);NativeHudDestroy(d,sc);
  failAfter=1;allocationAttempts=0;NativeHudRegister(d,pd,sc,&ci,Driver);NativeHudImages(d,sc,2,images);assert(liveImages==0 && liveMemory==0 && liveViews==1);NativeHudDestroy(d,sc);
- config.provider=FGProvider::XeSS;assert(NativeHudWrap("vkCreateImageView",(PFN_vkVoidFunction)MockView)==(PFN_vkVoidFunction)MockView);auto oldTags=tagCalls;NativeHudTag(&pi,token,42);assert(tagCalls==oldTags);
- puts("Native HUD production path with mocked Vulkan/SDK: correct format/layout/copy, one copy per image epoch, exact submitted-frame tags, null on mismatch/reset/reuse/teardown, FG-off no copy, allocation failure cleanup, XeSS untouched: PASS");
+ config.provider=FGProvider::XeSS;assert(NativeHudWrap("vkCreateImageView",(PFN_vkVoidFunction)MockView)==(PFN_vkVoidFunction)MockView);auto oldTags=tagCalls;NativeHudTag(&pi,token,42,true);assert(tagCalls==oldTags);
+ puts("Native HUD production path with mocked Vulkan/SDK: correct format/layout/copy, one copy per image epoch, exact submitted-frame tags, mid-session invariance, reset/mismatch/teardown, FG-off no copy, allocation failure cleanup, XeSS untouched: PASS");
 }

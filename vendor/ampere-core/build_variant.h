@@ -1,0 +1,16 @@
+#pragma once
+#define MFG_PRODUCT "RTXMFG"
+#define MFG_PRODUCT_W L"RTXMFG"
+#define MFG_CORE_W L"RTXMFGCore.dll"
+#define MFG_SHIM_W L"MFGUnlocker.dll"
+#define MFG_CONFIG_W L"RTXMFG-Universal.json"
+#define MFG_STATUS_W L"RTXMFG-Universal.status.json"
+#define MFG_CONFIG_ENV_W L"RTX_MFG_CONFIG_PATH"
+#define MFG_STATUS_ENV_W L"RTX_MFG_STATUS_PATH"
+#define MFG_OVERLAY_TITLE "DLSS MFG"
+#define MFG_BACKEND_ABI 0x0003000Bu
+#define MFG_STATUS_VERSION "41"
+#define MFG_STATUS_VERSION_NUMBER 41u
+#define MFG_ENV_PREFIX_W L"RTX_MFG_"
+#define MFG_LOG_PREFIX_W L"RTXMFG"
+#define MFG_LOG_PREFIX "RTXMFG"

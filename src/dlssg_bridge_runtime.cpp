@@ -136,17 +136,21 @@ bool Runtime::CreatePresentation(HWND hwnd,ID3D12CommandQueue*,IDXGIFactory4* fa
   if(!maximumGenerated_)return Fail("DLSSG/numFramesToGenerateMax",E_FAIL);
   return true;
 }
-bool Runtime::SetEnabled(bool enabled,uint32_t generated){
-  if(!options_ || !swapchain_ || (enabled && (!generated || generated>maximumGenerated_ || generated>requestedMaximum_)))
+bool Runtime::SetEnabled(bool enabled,uint32_t generated,bool dynamicMode,float dynamicTargetFps){
+  const uint32_t maxAllowed=(std::min)(maximumGenerated_,requestedMaximum_);
+  if(!options_ || !swapchain_ || (enabled && !dynamicMode && (!generated || generated>maximumGenerated_ || generated>requestedMaximum_)))
     return Fail("SetEnabled/arguments",E_INVALIDARG);
-  const uint32_t count=enabled?generated:generated_;
-  if(enabledKnown_ && enabled_==enabled && generated_==count){status_={};return true;}
+  const uint32_t count=enabled?(dynamicMode?(maxAllowed?maxAllowed:generated):generated):generated_;
+  const bool useDynamic=enabled && dynamicMode && last_.dynamicMfgSupported;
+  const float target=useDynamic?dynamicTargetFps:0.f;
+  if(enabledKnown_ && enabled_==enabled && generated_==count && dynamicMode_==useDynamic && dynamicTarget_==target){status_={};return true;}
   sl::DLSSGOptions options{};
-  options.mode=enabled?sl::DLSSGMode::eOn:sl::DLSSGMode::eOff;
+  options.mode=!enabled?sl::DLSSGMode::eOff:(useDynamic?sl::DLSSGMode::eDynamic:sl::DLSSGMode::eOn);
   options.numFramesToGenerate=count;
+  options.dynamicTargetFrameRate=target;
   options.flags=sl::DLSSGFlags::eRetainResourcesWhenOff;
   if(!Check("slDLSSGSetOptions",options_(viewport_,options)))return false;
-  enabled_=enabled;enabledKnown_=true;generated_=count;return true;
+  enabled_=enabled;enabledKnown_=true;generated_=count;dynamicMode_=useDynamic;dynamicTarget_=target;return true;
 }
 Runtime::Frame* Runtime::GetFrame(uint64_t id,bool create){
   for(auto& frame:frames_)if(frame.token && frame.id==id)return &frame;
@@ -162,8 +166,11 @@ Runtime::Frame* Runtime::GetFrame(uint64_t id,bool create){
 bool Runtime::Sleep(uint64_t id,uint32_t fpsCap,uint32_t outputCap,uint32_t outputs){
   if(!sleep_ || !swapchain_)return Fail("Sleep/uninitialized",E_UNEXPECTED);
   // Limit at Reflex's frame-start boundary instead of delaying completed work
-  // immediately before Present. Zero restores uncapped low-latency pacing.
-  const uint32_t limitUs=FrameBudgetUs(fpsCap,outputCap,outputs);
+  // immediately before Present. Streamline's frameLimitUs caps OUTPUT frames
+  // when DLSS-G is active, so scale rendered FPSCap by active outputs. Zero restores uncapped low-latency pacing.
+  const uint32_t effectiveOutputs=(std::max)(1u,outputs);
+  const uint32_t scaledCap=fpsCap?fpsCap*effectiveOutputs:0u;
+  const uint32_t limitUs=FrameBudgetUs(scaledCap,outputCap,1u);
   if(limitUs!=reflexFrameLimitUs_){
     sl::ReflexOptions reflex{};reflex.mode=sl::ReflexMode::eLowLatency;reflex.frameLimitUs=limitUs;
     if(!Check("slReflexSetOptions/frame-limit",reflexOptions_(reflex)))return false;
@@ -230,7 +237,7 @@ bool Runtime::PollState(){
   last_.numFramesActuallyPresented=state.numFramesActuallyPresented;
   last_.status=static_cast<uint32_t>(state.status);
   last_.numFramesToGenerateMax=state.numFramesToGenerateMax;
-  last_.vsyncSupported=state.bIsVsyncSupportAvailable==sl::Boolean::eTrue;
+  last_.vsyncSupported=state.bIsVsyncSupportAvailable==sl::Boolean::eTrue;last_.dynamicMfgSupported=state.bIsDynamicMFGSupported==sl::Boolean::eTrue;
   maximumGenerated_=state.numFramesToGenerateMax<5?state.numFramesToGenerateMax:5;
   if(requestedMaximum_ && maximumGenerated_>requestedMaximum_)maximumGenerated_=requestedMaximum_;
   inputFence_=static_cast<ID3D12Fence*>(state.inputsProcessingCompletionFence);
@@ -286,7 +293,7 @@ bool Runtime::Shutdown(){
     if(stopped)reflexActive_=false;ok=stopped && ok;
   }
   frames_={};inputFence_=nullptr;inputFenceValue_=0;tagged_=false;enabled_=false;haveState_=false;
-  enabledKnown_=false;presentPending_=false;haveLastMarker_=false;generated_=1;
+  enabledKnown_=false;presentPending_=false;haveLastMarker_=false;dynamicMode_=false;dynamicTarget_=0.f;generated_=1;
   maximumGenerated_=requestedMaximum_=0;return ok;
 }
 void Runtime::ReleaseBinding(){

@@ -10,7 +10,10 @@
 #include <delayimp.h>
 #include <vector>
 #include <string>
+#include <deque>
+#include <condition_variable>
 #include "diagnostic_channel.h"
+#include "version_query.h"
 namespace { std::mutex g_m; char g_path[MAX_PATH]{}; LARGE_INTEGER g_t0{}, g_freq{}; }
 namespace {
 fgvk::DiagnosticSnapshot* diagnosticSnapshot{};
@@ -105,9 +108,9 @@ void LogModules(){
   if(snapshot==INVALID_HANDLE_VALUE){Log("module snapshot failed: Windows error=%lu",GetLastError());return;}
   MODULEENTRY32 module{};module.dwSize=sizeof(module);unsigned count=0;
   if(Module32First(snapshot,&module))do{
-    DWORD ignored{};auto size=GetFileVersionInfoSizeA(module.szExePath,&ignored);VS_FIXEDFILEINFO* info{};UINT bytes{};std::vector<char> version(size);
-    bool found=size && GetFileVersionInfoA(module.szExePath,0,size,version.data()) && VerQueryValueA(version.data(),"\\",(void**)&info,&bytes) && bytes>=sizeof(*info);
-    Log("module: base=%p size=0x%lx name=%s path=%s version=%u.%u.%u.%u",module.modBaseAddr,module.modBaseSize,module.szModule,module.szExePath,found?HIWORD(info->dwFileVersionMS):0,found?LOWORD(info->dwFileVersionMS):0,found?HIWORD(info->dwFileVersionLS):0,found?LOWORD(info->dwFileVersionLS):0);
+    VS_FIXEDFILEINFO info{};
+    const bool found=QueryFileVersionA(module.szExePath,info);
+    Log("module: base=%p size=0x%lx name=%s path=%s version=%u.%u.%u.%u",module.modBaseAddr,module.modBaseSize,module.szModule,module.szExePath,found?HIWORD(info.dwFileVersionMS):0,found?LOWORD(info.dwFileVersionMS):0,found?HIWORD(info.dwFileVersionLS):0,found?LOWORD(info.dwFileVersionLS):0);
   }while(++count<512 && Module32Next(snapshot,&module));
   CloseHandle(snapshot);
 }
@@ -128,19 +131,41 @@ void SetDebugLogging(bool enabled){
   exceptionFile=CreateFileA(g_path,FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
   if(exceptionFile!=INVALID_HANDLE_VALUE)AddVectoredExceptionHandler(0,RecordException);
 }
+// Lines are queued and written by one background thread: the present and game threads never wait on
+// file opens, antivirus scans or disk flushes (a synchronous open+write+flush+close cost 1.5-4.4 ms).
+namespace {
+std::deque<std::string> g_queue;std::condition_variable g_queueReady;HANDLE g_writer{};
+constexpr size_t kQueueLimit=8192;
+DWORD WINAPI LogWriter(void*){
+  HANDLE file=INVALID_HANDLE_VALUE;std::deque<std::string> batch;std::string block;
+  for(;;){
+    {std::unique_lock<std::mutex> lk(g_m);g_queueReady.wait(lk,[]{return !g_queue.empty();});batch.swap(g_queue);}
+    if(file==INVALID_HANDLE_VALUE)file=CreateFileA(g_path,FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    block.clear();for(auto& line:batch)block+=line;batch.clear();
+    if(file!=INVALID_HANDLE_VALUE){DWORD written{};WriteFile(file,block.data(),(DWORD)block.size(),&written,nullptr);}
+  }
+}
+}
 // Every line carries wall-clock time (to line up with sl.log's HH-MM-SS stamps) and seconds
 // since DllMain.
 static void WriteLog(const char* fmt,va_list ap) {
-  std::lock_guard<std::mutex> lk(g_m);
-  HANDLE file=CreateFileA(g_path,FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);if(file==INVALID_HANDLE_VALUE)return;
+  struct LastErrorGuard {
+    DWORD err;
+    LastErrorGuard():err(GetLastError()){}
+    ~LastErrorGuard(){SetLastError(err);}
+  } lastErrorGuard;
   SYSTEMTIME st; GetLocalTime(&st);
   LARGE_INTEGER now; QueryPerformanceCounter(&now);
   double el = g_freq.QuadPart ? (double)(now.QuadPart-g_t0.QuadPart)/(double)g_freq.QuadPart : 0.0;
   char prefix[128]{};snprintf(prefix,sizeof(prefix),"[%02u:%02u:%02u.%03u +%8.3fs tid=%lu] ",st.wHour,st.wMinute,st.wSecond,st.wMilliseconds,el,GetCurrentThreadId());
   va_list copy;va_copy(copy,ap);int length=vsnprintf(nullptr,0,fmt,copy);va_end(copy);
-  if(length<0 || length>1048576){CloseHandle(file);return;}
+  if(length<0 || length>1048576)return;
   std::vector<char> message((size_t)length+1);vsnprintf(message.data(),message.size(),fmt,ap);
-  std::string record=std::string(prefix)+message.data()+"\n";DWORD written{};WriteFile(file,record.data(),(DWORD)record.size(),&written,nullptr);FlushFileBuffers(file);CloseHandle(file); }
+  std::string record=std::string(prefix)+message.data()+"\n";
+  {std::lock_guard<std::mutex> lk(g_m);
+   if(!g_writer)g_writer=CreateThread(nullptr,0,LogWriter,nullptr,0,nullptr); // starts after DllMain returns; never waited on
+   if(g_queue.size()<kQueueLimit)g_queue.push_back(std::move(record));}
+  g_queueReady.notify_one(); }
 void Log(const char* fmt,...){va_list ap;va_start(ap,fmt);WriteLog(fmt,ap);va_end(ap);}
 void LogDebug(const char* fmt,...){if(!DebugLoggingEnabled())return;va_list ap;va_start(ap,fmt);WriteLog(fmt,ap);va_end(ap);}
 }

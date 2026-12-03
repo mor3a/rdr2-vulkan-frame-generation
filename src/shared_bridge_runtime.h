@@ -43,9 +43,10 @@ public:
     if(!IsDLSS() && !xess_.SetInterpolations(count))return false;
     generated_=count;return true;
   }
-  bool SetEnabled(bool enabled){bool ok=IsDLSS()?dlss_.SetEnabled(enabled,generated_):xess_.SetEnabled(enabled);if(ok)enabled_=enabled;return ok;}
-  bool Sleep(uint32_t id,uint32_t fpsCap=0){const auto target=Rt().outputFPSCap.load();const auto outputs=enabled_?generated_+1:1;return IsDLSS()?dlss_.Sleep(id,fpsCap,target,outputs):xess_.Sleep(id,fpsCap,target,outputs);}
+  bool SetEnabled(bool enabled){const bool dyn=IsDLSS() && Rt().dynamicFG.load(std::memory_order_relaxed) && dlss_.DynamicMfgSupported();const float dynTarget=float(EffectiveDynamicTargetFps(Rt().dynamicTargetFPS.load(std::memory_order_relaxed),EffectiveRefreshRateHz(),Rt().vrrMode.load(std::memory_order_relaxed)));bool ok=IsDLSS()?dlss_.SetEnabled(enabled,generated_,dyn,dynTarget):xess_.SetEnabled(enabled);if(ok)enabled_=enabled;return ok;}
+  bool Sleep(uint32_t id,uint32_t fpsCap=0){const auto target=EffectiveVrrOutputCapHz();const bool nativeDyn=IsDLSS() && Rt().dynamicFG.load(std::memory_order_relaxed) && dlss_.DynamicMfgSupported();const auto outputs=(enabled_ && !nativeDyn)?generated_+1:1;return IsDLSS()?dlss_.Sleep(id,fpsCap,target,outputs):xess_.Sleep(id,fpsCap,target,outputs);}
   bool VSyncSupported()const{return !IsDLSS() || dlss_.VSyncSupported();}
+  bool DynamicMfgSupported()const{return IsDLSS() && dlss_.DynamicMfgSupported();}
   bool Marker(uint32_t id,xell_latency_marker_type_t m){return IsDLSS()?dlss_.Marker(id,uint32_t(m)):xess_.Marker(id,m);}
   bool SetPresentId(uint32_t id){return IsDLSS() || xess_.SetPresentId(id);}
   bool TagFrame(uint32_t id,const xefg_swapchain_frame_constant_data_t& c,

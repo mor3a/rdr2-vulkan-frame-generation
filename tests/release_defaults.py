@@ -14,7 +14,7 @@ assert 'CheckUpdates' not in c
 assert not any('developer' in key or 'simulate' in key or 'benchmark' in key for key in c)
 menu=(root/'src/menu.cpp').read_text(encoding='utf-8')
 assert '0.80 experiments' not in menu
-assert 'DLSS-G backend"' not in menu and 'Camera source"' not in menu
+assert 'DLSS-G backend"' not in menu and 'ImGui::Combo("Camera source"' in menu
 assert 'RequestNativeRestart' in menu and 'PresetSelection' in menu
 assert 'requestedPreset!=Rt().appliedPreset' not in menu
 update=(root/'src/update_check.cpp').read_text(encoding='utf-8')

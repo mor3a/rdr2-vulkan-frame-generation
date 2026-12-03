@@ -7,3 +7,4 @@ EXPORTS
 
   MfgUnlockSetIntervalLogging @6
   MfgUnlockReadIntervals @7
+  MfgUnlockSyncStreamline @8

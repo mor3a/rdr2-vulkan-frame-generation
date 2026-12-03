@@ -14,6 +14,7 @@ inline bool ValidUpdateLabel(const char* value){
 }
 // Nexus version labels are publisher text, not necessarily semantic versions.
 // Any different valid label is a notice, including older releases/beta suffixes.
+// Any version on Nexus other than the installed one shows the notice (the author's rule).
 inline bool UpdateVersionDiffers(const char* latest,const char* installed){
   return ValidUpdateLabel(latest) && ValidUpdateLabel(installed) && strcmp(latest,installed)!=0;
 }

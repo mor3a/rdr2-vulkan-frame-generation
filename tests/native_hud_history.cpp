@@ -17,5 +17,12 @@ int main(){
   h.Acquire(11);assert(h.Record(9,11));h.Acquire(11);h.Submit(9,1001);assert(!h.Matches(11,1001));
   h.Forget(9);assert(h.Record(9,11));h.Remove(11);h.Add(11);h.Acquire(11);h.Submit(9,1002);assert(!h.Matches(11,1002));
   assert(h.Record(9,11));h.Submit(9,0);assert(!h.Matches(11,1));
-  puts("Native HUD history: 1000 image cycles; exact submission token; no stale, discarded, unacquired or recycled-image fallback; secondary command tracking: PASS");
+  h.Submit(9,1003);assert(h.Matches(11,1003));
+  // Reset clears submitted state while keeping image registration intact.
+  h.Reset();assert(!h.Matches(11,1003));
+  h.Acquire(11);assert(h.Record(10,11));h.Submit(10,1004);assert(h.Matches(11,1004));
+  // Ring capacity (4 epochs) works cleanly across repeated Acquire cycles.
+  for(unsigned k=0;k<6;++k){h.Acquire(11);assert(!h.Matches(11,1004));}
+  assert(h.Record(11,11));h.Submit(11,1005);assert(h.Matches(11,1005));
+  puts("Native HUD history: 1000 image cycles; exact submission token; no stale, discarded, unacquired or recycled-image fallback; ring & Reset; secondary command tracking: PASS");
 }

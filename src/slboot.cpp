@@ -10,6 +10,8 @@
 #include "latency_imports.h"
 #include "runtime_errors.h"
 #include "ampere_boot.h"
+#include "../vendor/xemfg-reference/xemfg_dynamic.h"
+#include "../vendor/xemfg-reference/xemfg_window.h"
 
 #include <sl.h>
 #include <sl_helpers_vk.h>
@@ -27,6 +29,7 @@
 
 namespace fgvk {
 static HMODULE g_sl{};
+static std::atomic<bool> g_fastRearmAfterRestart{false};
 static wchar_t s_slDir[MAX_PATH]{};
 // Streamline production builds consult this DRS setting even when OTA flags are
 // disabled. Restrict the override to SL's caller and this process: no DRS writes.
@@ -119,6 +122,15 @@ static HMODULE LoadInterposer(){
     swprintf(s_slDir, MAX_PATH, L"%sRDR2VulkanFG\\Streamline", dir);
     g_sl = LoadLibraryExW(interposer,nullptr,LOAD_WITH_ALTERED_SEARCH_PATH);
     Log("Streamline runtime: %S (%s)", s_slDir, g_sl?"loaded":"LOAD FAILED");
+    if(g_sl){
+      if(HMODULE core=GetModuleHandleW(L"RTX40MFGCore.dll")){
+        using SyncFn=BOOL(WINAPI*)(HMODULE);
+        if(auto sync=(SyncFn)GetProcAddress(core,"MfgUnlockSyncStreamline")){
+          const BOOL synced=sync(g_sl);
+          Log("RTX40MFGCore Streamline sync -> %d",(int)synced);
+        }
+      }
+    }
   }
   if(!g_sl){auto native=GetLastError();s_slDir[0]=0;Log("Private Streamline runtime not available; root DLL not substituted");RuntimeErrors::ReportError(RuntimeErrors::Code::ProviderInit,"Bundled Streamline interposer is missing or could not load",(int)native);}
   return g_sl;
@@ -300,9 +312,13 @@ void OnDeviceCreated(){
 }
 
 void ApplyNativeFrameBudget(){
- static uint32_t previous=UINT32_MAX;
+ static uint32_t previous=0;
+ const bool sdkOwnsCap=Cfg().reflexSleep && GetSlFns().reflexSleep;
  const auto state=GetFGSnapshot();
- const uint32_t desired=FrameBudgetUs(Rt().fpsCap.load(),Rt().outputFPSCap.load(),state.requested && state.accepted?Rt().frames+1:1);
+ const bool nativeDyn=Rt().dynamicFG.load(std::memory_order_relaxed) && Rt().dynamicMfgSupported.load(std::memory_order_relaxed) && !Cfg().antiTearing;
+ const uint32_t activeGen=Rt().dynamicFG.load(std::memory_order_relaxed)?Rt().dynamicActiveFrames.load(std::memory_order_relaxed):Rt().frames;
+ const uint32_t outputs=(state.requested && state.accepted && !nativeDyn)?((std::max)(1u,activeGen)+1u):1u;
+ const uint32_t desired=sdkOwnsCap?FrameBudgetUs(Rt().fpsCap.load(std::memory_order_relaxed),EffectiveVrrOutputCapHz(),outputs):0u;
  if(!p_slReflexSetOptions || desired==previous)return;
  sl::ReflexOptions options{};options.mode=Cfg().reflexMode==2?sl::ReflexMode::eLowLatencyWithBoost:sl::ReflexMode::eLowLatency;options.frameLimitUs=desired;
  if(p_slReflexSetOptions(options)==sl::Result::eOk)previous=desired;
@@ -325,7 +341,7 @@ static void OnDLSSGApiError(const sl::APIError& error){
   RuntimeErrors::ReportError(RuntimeErrors::Code::PresentFailed,"DLSS-G reported an underlying Vulkan present/acquire failure",(int)error.vkRes);
   Log("DLSS-G API error callback: vkRes=%d",(int)error.vkRes);
 }
-bool SetDLSSGeneration(bool on){
+static bool ApplyDLSSGOptions(bool on, uint32_t dynamicGenFrames, bool keepTelemetry, bool retainWhenOff=true){
   if(on && !g_deviceFeaturesReady.load()){
     RuntimeErrors::ReportError(RuntimeErrors::Code::ProviderInit,"DLSS-G enable deferred until feature functions and Reflex initialization succeed");
     return false;
@@ -338,10 +354,33 @@ bool SetDLSSGeneration(bool on){
     return false;
   }
   sl::DLSSGOptions o{};
-  o.mode = on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+  const bool dynFg = Rt().dynamicFG.load(std::memory_order_relaxed);
+  const bool dynMfg = Rt().dynamicMfgSupported.load(std::memory_order_relaxed);
+  const bool useNativeDynamic = dynMfg && !Cfg().antiTearing;
   uint32_t n = Rt().frames; if(n<1) n=1; if(g_framesMax && n > g_framesMax) n = g_framesMax;
-  o.numFramesToGenerate = n;
-  o.flags = sl::DLSSGFlags::eRetainResourcesWhenOff | sl::DLSSGFlags::eEnableFullscreenMenuDetection;
+  if(on && dynFg && useNativeDynamic){
+    o.mode = sl::DLSSGMode::eDynamic;
+    n = g_framesMax ? (std::min)(5u, g_framesMax) : n;
+    o.numFramesToGenerate = n;
+    const uint32_t dynTarget = EffectiveDynamicTargetFps(Rt().dynamicTargetFPS.load(std::memory_order_relaxed), EffectiveRefreshRateHz(), Rt().vrrMode.load(std::memory_order_relaxed));
+    o.dynamicTargetFrameRate = dynTarget ? float(dynTarget) : 0.f;
+  }else if(on && dynFg && g_framesMax>=2){
+    static bool noted=false;
+    if(Cfg().antiTearing && dynMfg && !noted){
+      noted=true;
+      Log("Dynamic FG + Anti-tearing: using runtime dynamic multiplier (eOn) instead of Streamline eDynamic to avoid forced VSync-off");
+    }
+    uint32_t chosen = dynamicGenFrames ? dynamicGenFrames : Rt().dynamicActiveFrames.load(std::memory_order_relaxed);
+    if(chosen<1u) chosen=1u;
+    n = (std::min)(chosen, g_framesMax);
+    o.mode = sl::DLSSGMode::eOn;
+    o.numFramesToGenerate = n;
+  }else{
+    o.mode = on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+    o.numFramesToGenerate = n;
+  }
+  o.flags = retainWhenOff ? sl::DLSSGFlags::eRetainResourcesWhenOff : sl::DLSSGFlags{};
+  if(ReadFullscreenMenuDetection())o.flags = o.flags | sl::DLSSGFlags::eEnableFullscreenMenuDetection;
   o.onErrorCallback = &OnDLSSGApiError;
   // Native HUD capture supplies a HUD-less scene, not a UI alpha layer.
   // Do not enable recomposition using the old transparent placeholder.
@@ -353,19 +392,24 @@ bool SetDLSSGeneration(bool on){
   {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     g_fgState.optionsResult=(int)r;
-    if(accepted){g_fgState.accepted=on;g_fgState.measuredRatio=0;g_windowPolls=g_windowValid=0;g_windowShown=0;g_zeroTelemetryPolls=0;}
-    g_fgState.state=ClassifyFG(on,g_fgState.accepted,!accepted,false,0);
+    if(accepted){
+      g_fgState.accepted=on;
+      if(!keepTelemetry){g_fgState.measuredRatio=0;g_windowPolls=g_windowValid=0;g_windowShown=0;g_zeroTelemetryPolls=0;}
+    }
+    g_fgState.state=ClassifyFG(on,g_fgState.accepted,!accepted,false,g_fgState.measuredRatio);
   }
   RuntimeErrors::SetWarning(RuntimeErrors::Warning::VRAM,r==sl::Result::eWarnOutOfVRAM);
-  RuntimeErrors::SetWarning(RuntimeErrors::Warning::Telemetry,false);
+  if(!keepTelemetry)RuntimeErrors::SetWarning(RuntimeErrors::Warning::Telemetry,false);
   if(accepted){
-    UpdateMenuStats(g_framesMax,0,0);
+    if(!keepTelemetry)UpdateMenuStats(g_framesMax,0,0);
     SetFPSGenerationActive(on);
     RuntimeErrors::ClearError(RuntimeErrors::Code::ProviderOptions);
   }else RuntimeErrors::ReportError(RuntimeErrors::Code::ProviderOptions,"slDLSSGSetOptions rejected the requested mode; see native result",(int)r);
-  Log("SetDLSSGeneration(%d) frames=%u retainResources=1 -> %d", (int)on, n, (int)r);
+  if(keepTelemetry)Log("DLSS-G dynamic multiplier -> %ux (frames=%u result=%d)",n+1,n,(int)r);
+  else Log("SetDLSSGeneration(%d) frames=%u retainResources=%d -> %d", (int)on, n, (int)retainWhenOff, (int)r);
   return accepted;
 }
+bool SetDLSSGeneration(bool on, bool retainWhenOff){ return ApplyDLSSGOptions(on, 0, false, retainWhenOff); }
 
 // Present thread only (slDLSSGGetState is not thread safe and SL wants it synced with present).
 // Null options = status + frame stats only, no VRAM estimate (guide 13.0 / 17.0).
@@ -375,30 +419,40 @@ void RearmDLSSGeneration(){
   bool req=false;{std::lock_guard<std::mutex> lock(g_stateMutex);req=g_fgState.requested;}
   if(req){Log("DLSS-G re-arm: options re-applied (preset/provider refresh)");SetDLSSGeneration(true);}
 }
+using SetPresetFn=BOOL(WINAPI*)(uint32_t);
+static SetPresetFn LivePresetSetter(){
+  const auto core=GetModuleHandleW(L"RTX40MFGCore.dll");
+  return core?(SetPresetFn)GetProcAddress(core,"MfgUnlockSetPreset"):nullptr;
+}
+bool NativePresetApplicable(unsigned preset){
+  if(LivePresetSetter() || int(preset)==Rt().appliedPreset.load())return true;
+  RuntimeErrors::ReportError(RuntimeErrors::Code::ProviderOptions,"Live preset control is unavailable on this provider; restore the loaded preset or use the NVIDIA profile and restart the game");return false;
+}
 bool RestartNativeFGResources(unsigned preset){
   if(Cfg().provider!=FGProvider::DLSSG || preset>3 || GetFGSnapshot().accepted){
     RuntimeErrors::ReportError(RuntimeErrors::Code::ProviderOptions,"Native FG restart requires the feature to be disabled first");return false;
   }
-  const auto freeResources=g_sl?(PFun_slFreeResources*)GetProcAddress(g_sl,"slFreeResources"):nullptr;
-  if(!freeResources){RuntimeErrors::ReportError(RuntimeErrors::Code::ProviderOptions,"slFreeResources is unavailable; FG restart cannot continue");return false;}
-  const auto result=freeResources(sl::kFeatureDLSS_G,sl::ViewportHandle{0});
-  if(!FGResultAccepted(int(result))){RuntimeErrors::ReportError(RuntimeErrors::Code::ProviderOptions,"Native DLSS-G resource reset failed",int(result));return false;}
-  // The feature is off and its viewport resources are gone. Keep the Vulkan
-  // device, swapchain and loaded plugin intact; the next valid input rebuilds FG.
-  const auto core=GetModuleHandleW(L"RTX40MFGCore.dll");
-  using SetPreset=BOOL(WINAPI*)(uint32_t);
-  const auto setPreset=core?(SetPreset)GetProcAddress(core,"MfgUnlockSetPreset"):nullptr;
+  const auto setPreset=LivePresetSetter();
+  // Refuse an unsupported live preset before anything is freed.
+  if(!NativePresetApplicable(preset))return false;
+  // Disable with retainResources=0 already releases the NGX DLSS-G feature via
+  // sl.dlss_g without tearing down the loaded snippet state that slFreeResources clears.
   if(setPreset){
     if(!setPreset(preset)){RuntimeErrors::ReportError(RuntimeErrors::Code::ProviderOptions,"The loaded provider cannot apply this preset; check preset feedback and retry");return false;}
     Rt().appliedPreset=int(preset);
-  }else if(int(preset)!=Rt().appliedPreset.load()){
-    RuntimeErrors::ReportError(RuntimeErrors::Code::ProviderOptions,"Live preset control is unavailable on this provider; restore the loaded preset or use the NVIDIA profile and restart the game");return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    g_fgState.requested=false;g_fgState.accepted=false;
+    g_fgState.measuredRatio=0;g_windowPolls=g_windowValid=0;g_windowShown=0;g_zeroTelemetryPolls=0;
+    g_fgState.state=ClassifyFG(false,false,false,false,0);
   }
   RuntimeErrors::ClearError(RuntimeErrors::Code::ProviderOptions);
   RuntimeErrors::ClearError(RuntimeErrors::Code::ProviderState);
   RuntimeErrors::ClearError(RuntimeErrors::Code::ConstantsFailed);
   RuntimeErrors::ClearError(RuntimeErrors::Code::FrameIndex);
-  Log("Native FG restart: viewport resources released; requested preset=%u; awaiting fresh SR inputs",preset);
+  g_fastRearmAfterRestart.store(false,std::memory_order_relaxed);
+  Log("Native FG restart: feature disabled cleanly without retain; requested preset=%u; awaiting fresh SR inputs",preset);
   return true;
 }
 void PollDLSSGState(){
@@ -407,6 +461,7 @@ void PollDLSSGState(){
     if(now>=retryAt){retryAt=now+2000;OnDeviceCreated();}
     if(!g_deviceFeaturesReady.load())return;
   }
+  ApplyNativeFrameBudget();
   if(!p_slDLSSGGetState){static bool reported=false;if(!reported){reported=true;RuntimeErrors::ReportError(RuntimeErrors::Code::ProviderState,"slDLSSGGetState is unavailable; displayed FPS is not verified");}return;}
   if(!p_slIsFeatureSupported)p_slIsFeatureSupported=(PFun_slIsFeatureSupported*)GetProcAddress(g_sl,"slIsFeatureSupported");
   { static bool supportQueried=false;
@@ -420,6 +475,7 @@ void PollDLSSGState(){
     } }
   sl::DLSSGState st{};
   bool doRearm=false;float rearmRatio=0;
+  uint32_t applyDynamicGen=0; bool applyDynamicModeChange=false;
   sl::ViewportHandle vp{0};
   auto result=p_slDLSSGGetState(vp, st, nullptr);
   const bool valid=result==sl::Result::eOk || result==sl::Result::eWarnOutOfVRAM;
@@ -443,7 +499,77 @@ void PollDLSSGState(){
       if(maximum!=g_framesMax)Log("DLSS-G multiplier capacity: GPU=%s generatedMax=%u exposed=%ux unlock=%s",GPUName(),st.numFramesToGenerateMax,maximum+1,GPUUnlockStatus());
       g_framesMax=maximum;
     }
-    if((uint32_t)st.status){
+    const bool dynMfgSupported=st.bIsDynamicMFGSupported==sl::Boolean::eTrue;
+    Rt().dynamicMfgSupported.store(dynMfgSupported,std::memory_order_relaxed);
+    {
+      static bool lastDynFg=false,lastUseNativeDyn=false,lastVrrMode=false;static uint32_t lastDynTarget=0;
+      static xemfg_standalone::DynamicFrames dynCtrl{};
+      static uint32_t lastAppliedDynGen=0;
+      static LARGE_INTEGER qpcFreq{},prevQpc{};
+      static ULONGLONG lastHzTick=0;static uint32_t cachedHz=0;
+      static HWND ownWindow=nullptr;
+      if(!qpcFreq.QuadPart)QueryPerformanceFrequency(&qpcFreq);
+      LARGE_INTEGER nowQpc{};QueryPerformanceCounter(&nowQpc);
+      double frameMs=16.667;
+      if(prevQpc.QuadPart && qpcFreq.QuadPart && nowQpc.QuadPart>prevQpc.QuadPart)
+        frameMs=double(nowQpc.QuadPart-prevQpc.QuadPart)*1000.0/double(qpcFreq.QuadPart);
+      prevQpc=nowQpc;
+      const double nowMs=qpcFreq.QuadPart?double(nowQpc.QuadPart)*1000.0/double(qpcFreq.QuadPart):double(GetTickCount64());
+      const HWND fg=GetForegroundWindow();
+      if(fg){DWORD pid=0;if(GetWindowThreadProcessId(fg,&pid) && pid==GetCurrentProcessId())ownWindow=fg;}
+      const bool dynFg=Rt().dynamicFG.load(std::memory_order_relaxed);
+      const bool useNativeDyn=dynMfgSupported && !Cfg().antiTearing;
+      const bool vrrMode=Rt().vrrMode.load(std::memory_order_relaxed);
+      const uint32_t dynTarget=Rt().dynamicTargetFPS.load(std::memory_order_relaxed);
+      bool fgRequested=false,fgAccepted=false;
+      {std::lock_guard<std::mutex> lock(g_stateMutex);fgRequested=g_fgState.requested;fgAccepted=g_fgState.accepted;}
+      if(dynFg && useNativeDyn){
+        dynCtrl.Reset();lastAppliedDynGen=0;
+        Rt().dynamicActiveFrames.store(g_framesMax ? (std::min)(5u,g_framesMax) : Rt().frames, std::memory_order_relaxed);
+        if((dynFg!=lastDynFg || dynTarget!=lastDynTarget || useNativeDyn!=lastUseNativeDyn || vrrMode!=lastVrrMode) && fgRequested)doRearm=true;
+      }else if(dynFg && g_framesMax>=2){
+        const ULONGLONG tick=GetTickCount64();
+        if(!cachedHz || tick-lastHzTick>=2000){
+          lastHzTick=tick;
+          const uint32_t hz=ownWindow?xemfg_standalone::WindowRefreshHz(ownWindow):0;
+          cachedHz=hz?hz:EffectiveRefreshRateHz();
+        }
+        xemfg_standalone::DynamicSettings ds{};
+        ds.enabled=fgRequested && fgAccepted;
+        ds.maxFrames=(std::clamp)(g_framesMax+1u,2u,6u);
+        ds.targetFps=EffectiveDynamicTargetFps(dynTarget,cachedHz,vrrMode);
+        ds.rounding=1;
+        ds.allow1x=false;
+        ds.targetAsCap=false;
+        ds.limitFps=0u;
+        xemfg_standalone::DynamicFrames::Frame df{};
+        df.nowMs=nowMs;
+        df.frameMs=frameMs;
+        df.sleepMs=0.0;
+        df.presentMs=0.0;
+        df.refreshFps=double(cachedHz);
+        df.focus=xemfg_standalone::WindowFocus(ownWindow);
+        const uint32_t curGen=lastAppliedDynGen?lastAppliedDynGen:(std::clamp)(Rt().frames,1u,g_framesMax);
+        df.frames=curGen+1u;
+        const uint32_t nextPresented=dynCtrl.Update(df,ds);
+        const uint32_t nextGen=(std::clamp)(nextPresented>1u?(nextPresented-1u):1u,1u,g_framesMax);
+        Rt().dynamicActiveFrames.store(nextGen,std::memory_order_relaxed);
+        if(fgRequested && fgAccepted && (!lastDynFg || lastUseNativeDyn || nextGen!=lastAppliedDynGen)){
+          lastAppliedDynGen=nextGen;
+          applyDynamicGen=nextGen;
+        }
+      }else{
+        dynCtrl.Reset();lastAppliedDynGen=0;
+        Rt().dynamicActiveFrames.store(Rt().frames,std::memory_order_relaxed);
+        if(lastDynFg && fgRequested){
+          if(lastUseNativeDyn)doRearm=true;
+          else applyDynamicModeChange=true;
+        }
+      }
+      lastDynFg=dynFg;lastDynTarget=dynTarget;lastUseNativeDyn=useNativeDyn;lastVrrMode=vrrMode;
+    }
+    bool fgReq=false;{std::lock_guard<std::mutex> lock(g_stateMutex);fgReq=g_fgState.requested;}
+    if((uint32_t)st.status && fgReq){
       char detail[256];std::snprintf(detail,sizeof(detail),"DLSS-G status bits=0x%x: resolutionLow=%u reflexMissing=%u unsupportedHDR=%u invalidConstants=%u backbufferIndex=%u",(unsigned)st.status,!!((unsigned)st.status&1),!!((unsigned)st.status&2),!!((unsigned)st.status&4),!!((unsigned)st.status&8),!!((unsigned)st.status&16));
       RuntimeErrors::ReportError(RuntimeErrors::Code::ProviderState,detail,(int)st.status);
     }else RuntimeErrors::ClearError(RuntimeErrors::Code::ProviderState);
@@ -488,14 +614,19 @@ void PollDLSSGState(){
     // because requested/accepted bookkeeping is untouched.
     { static ULONGLONG unmeasuredSince=0,lastRearm=0;const ULONGLONG nowMs=GetTickCount64();
       const bool stuck=g_fgState.requested&&g_fgState.accepted&&g_fgState.measuredRatio<=1.01f&&(uint32_t)st.status==0;
+      const bool fastRearm=g_fastRearmAfterRestart.load(std::memory_order_relaxed);
+      const ULONGLONG stuckThresholdMs=fastRearm?300ull:5000ull;
+      const ULONGLONG cooldownMs=fastRearm?300ull:15000ull;
       if(stuck){ if(!unmeasuredSince)unmeasuredSince=nowMs;
-        else if(nowMs-unmeasuredSince>=5000&&nowMs-lastRearm>=15000){ lastRearm=nowMs;unmeasuredSince=0;doRearm=true;rearmRatio=g_fgState.measuredRatio; } }
-      else unmeasuredSince=0; }
+        else if(nowMs-unmeasuredSince>=stuckThresholdMs&&nowMs-lastRearm>=cooldownMs){ lastRearm=nowMs;unmeasuredSince=0;doRearm=true;rearmRatio=g_fgState.measuredRatio;g_fastRearmAfterRestart.store(false,std::memory_order_relaxed); } }
+      else{ unmeasuredSince=0; if(g_fgState.measuredRatio>1.05f)g_fastRearmAfterRestart.store(false,std::memory_order_relaxed); } }
   }
   // SetDLSSGeneration locks g_stateMutex itself; calling it while this
   // function's lock_guard held self-deadlocked the present thread (freeze
   // after preset changes). Always re-arm after the lock is released.
-  if(doRearm){ Log("DLSS-G re-arm: accepted but not generating for 5s (ratio=%.3f); options re-applied",rearmRatio); SetDLSSGeneration(true); }
+  if(applyDynamicGen>0){ ApplyDLSSGOptions(true, applyDynamicGen, true); }
+  else if(applyDynamicModeChange){ Log("DLSS-G dynamic switched back to manual %ux", Rt().frames+1); ApplyDLSSGOptions(true, 0, true); }
+  else if(doRearm){ Log("DLSS-G re-arm: accepted but not generating for 5s (ratio=%.3f); options re-applied",rearmRatio); SetDLSSGeneration(true); }
 }
 }
 

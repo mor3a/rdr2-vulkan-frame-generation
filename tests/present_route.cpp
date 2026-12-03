@@ -1,9 +1,9 @@
 #include "present_route.h"
 #include <cstdio>
 int main(){using namespace fgvk;int failures=0;auto check=[&](bool ok){if(!ok)++failures;};
-// No swapchain tracked yet: never divert, creation may predate the wrapper.
-check(RoutePresent(true,false,1)==PresentRoute::FrameGeneration);
-check(RoutePresent(true,true,1)==PresentRoute::FrameGeneration);
+// No swapchain tracked yet (auxiliary presenter before game swapchain creation): native path when presenting a swapchain.
+check(RoutePresent(true,false,1)==PresentRoute::Native);
+check(RoutePresent(true,true,1)==PresentRoute::Native);
 // Owned swapchain known: frame generation path.
 check(RoutePresent(false,true,1)==PresentRoute::FrameGeneration);
 check(RoutePresent(false,true,2)==PresentRoute::FrameGeneration);

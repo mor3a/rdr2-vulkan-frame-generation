@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 namespace fgvk {
 void StartMenu();
+void MenuInstallCursorHooks();
 void MenuBindWindow(void* window);
 bool ConsumeMenuRequest(bool& off,uint32_t& frames);
 void UpdateMenuRuntime(bool off,uint32_t frames);

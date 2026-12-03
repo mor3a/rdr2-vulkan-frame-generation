@@ -2,13 +2,14 @@
 #include "hud_mask_spv.h"
 #include "log.h"
 #include "ffx_api/vk/ffx_api_vk.h"
+#include <windows.h>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
 namespace fgvk {
 namespace {
-constexpr uint32_t SetCount=3;
+constexpr uint32_t SetCount=18;
 VkDevice device{}; VkPhysicalDevice physical{}; PFN_vkGetDeviceProcAddr gdpa{};
 VkFormat format{}; VkExtent2D extent{}; VkImage outputImage{}; VkDeviceMemory outputMemory{};
 VkImageView outputView{}; VkSampler sampler{}; VkDescriptorSetLayout setLayout{}; VkDescriptorPool pool{};
@@ -52,7 +53,19 @@ bool CreateOutput(){
   ci.usage=VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
   if(create(device,&ci,nullptr,&outputImage)!=VK_SUCCESS)return false;
   VkMemoryRequirements req{};getReq(device,outputImage,&req);
-  uint32_t type=UINT32_MAX;for(uint32_t i=0;i<32;++i)if(req.memoryTypeBits&(1u<<i)){type=i;break;}
+  uint32_t type=UINT32_MAX;
+  if(physical){
+    HMODULE vk=GetModuleHandleW(L"vulkan-1.dll");
+    auto getMemProps=vk?reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(GetProcAddress(vk,"vkGetPhysicalDeviceMemoryProperties")):nullptr;
+    if(getMemProps){
+      VkPhysicalDeviceMemoryProperties mp{};
+      getMemProps(physical,&mp);
+      for(uint32_t i=0;i<mp.memoryTypeCount && i<32;++i){
+        if((req.memoryTypeBits&(1u<<i)) && (mp.memoryTypes[i].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)){type=i;break;}
+      }
+    }
+  }
+  if(type==UINT32_MAX)for(uint32_t i=0;i<32;++i)if(req.memoryTypeBits&(1u<<i)){type=i;break;}
   if(type==UINT32_MAX)return false;
   VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=req.size;ai.memoryTypeIndex=type;
   if(allocate(device,&ai,nullptr,&outputMemory)!=VK_SUCCESS||bind(device,outputImage,outputMemory,0)!=VK_SUCCESS)return false;
@@ -85,7 +98,9 @@ bool CreatePipeline(){
   VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,3*SetCount},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,SetCount}};
   VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};dpi.maxSets=SetCount;dpi.poolSizeCount=2;dpi.pPoolSizes=sizes;
   if(createPool(device,&dpi,nullptr,&pool)!=VK_SUCCESS)return false;
-  VkDescriptorSetLayout layouts[SetCount]{setLayout,setLayout,setLayout};VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};dai.descriptorPool=pool;dai.descriptorSetCount=SetCount;dai.pSetLayouts=layouts;
+  VkDescriptorSetLayout layouts[SetCount]{};
+  for(uint32_t i=0;i<SetCount;++i)layouts[i]=setLayout;
+  VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};dai.descriptorPool=pool;dai.descriptorSetCount=SetCount;dai.pSetLayouts=layouts;
   if(allocSets(device,&dai,sets)!=VK_SUCCESS)return false;
   VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};si.magFilter=si.minFilter=VK_FILTER_NEAREST;si.mipmapMode=VK_SAMPLER_MIPMAP_MODE_NEAREST;
   si.addressModeU=si.addressModeV=si.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;si.maxLod=0;
@@ -115,6 +130,18 @@ void HudMaskInit(VkDevice d,VkPhysicalDevice pd,PFN_vkGetDeviceProcAddr getProc,
 }
 
 void HudMaskDestroy(){std::lock_guard<std::mutex> lock(gate);DestroyAll();device={};physical={};gdpa=nullptr;format=VK_FORMAT_UNDEFINED;extent={};}
+
+void HudMaskForgetImage(VkImage image){
+  if(!image)return;
+  std::lock_guard<std::mutex> lock(gate);
+  auto it=imageViews.find(image);
+  if(it==imageViews.end())return;
+  if(it->second && device && gdpa){
+    auto destroyView=D<PFN_vkDestroyImageView>("vkDestroyImageView");
+    if(destroyView)destroyView(device,it->second,nullptr);
+  }
+  imageViews.erase(it);
+}
 
 bool HudMaskApply(VkCommandBuffer cmd,FfxApiResource real,FfxApiResource hudless,FfxApiResource generated){
   std::lock_guard<std::mutex> lock(gate);

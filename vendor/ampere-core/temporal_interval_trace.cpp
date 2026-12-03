@@ -1,4 +1,7 @@
+#include "build_variant.h"
+#include "gpu_dispatch.h"
 #include "temporal_interval_trace.h"
+#include "diagnostic_paths.h"
 
 #include <nvsdk_ngx.h>
 
@@ -49,6 +52,9 @@ SLIST_HEADER gFreeEvents{};
 SLIST_HEADER gPendingEvents{};
 std::atomic<uint32_t> gInitializationState{0};
 std::atomic<bool> gEnabled{false};
+// GitHub issue 122: the FPS readout needs only the counters below; the CSV (one row per real frame, unbounded
+// within a session) is an opt-in diagnostic, read once at Initialize.
+std::atomic<bool> gFileEnabled{false};
 std::atomic<bool> gLogReady{false};
 std::atomic<uint64_t> gSequence{0};
 std::atomic<uint64_t> gValidSamples{0};
@@ -60,17 +66,16 @@ std::atomic<int32_t> gLastCount{0};
 std::atomic<int32_t> gLastIndex{0};
 std::atomic<uint32_t> gLastPositionNumerator{0};
 std::atomic<uint32_t> gLastPositionDenominator{0};
-std::array<std::atomic<uintptr_t>, kFirstSampleHandleCapacity>
-    gFirstSampleHandles{};
-std::array<std::atomic<uint64_t>, kFirstSampleHandleCapacity>
-    gFirstSampleCounts{};
+FirstSampleTable<kFirstSampleHandleCapacity> gFirstSamples;
 LARGE_INTEGER gQpcFrequency{};
 int64_t gLastWrittenQpc = 0;
-SRWLOCK gIntervalLock=SRWLOCK_INIT;
-std::array<double,512> gIntervals{};
-uint32_t gIntervalCount{},gIntervalNext{};
+int64_t gLastSampleQpc = 0;
+SRWLOCK gIntervalLock = SRWLOCK_INIT;
+std::array<double, 512> gIntervals{};
+uint32_t gIntervalCount = 0;
+uint32_t gIntervalNext = 0;
 FILE* gTrace = nullptr;
-wchar_t gFileName[64]{};
+wchar_t gFileName[160]{};
 wchar_t gFilePath[32768]{};
 
 bool FullyInitialized() noexcept
@@ -91,12 +96,26 @@ void ReadParameters(const NVSDK_NGX_Parameter* parameters,
             parameters->Get("DLSSG.MultiFrameIndex", &event.index));
         event.maximumResult = static_cast<uint32_t>(
             parameters->Get("DLSSG.MultiFrameCountMax", &event.maximum));
-        event.frameIdResult = static_cast<uint32_t>(
-            parameters->Get("DLSSG.BackbufferFrameID", &event.frameId));
-        ID3D12Resource* output = nullptr;
-        event.outputResult = static_cast<uint32_t>(
-            parameters->Get("DLSSG.OutputInterpolated", &output));
-        event.output = reinterpret_cast<uintptr_t>(output);
+        if (gpu_dispatch::UsesTranslatedProgram())
+        {
+            void* frame = nullptr;
+            void* output = nullptr;
+            event.frameIdResult = static_cast<uint32_t>(
+                parameters->Get("DLSSG.BackbufferFrameID", &frame));
+            event.frameId = reinterpret_cast<uintptr_t>(frame);
+            event.outputResult = static_cast<uint32_t>(
+                parameters->Get("DLSSG.OutputInterpolated", &output));
+            event.output = reinterpret_cast<uintptr_t>(output);
+        }
+        else
+        {
+            event.frameIdResult = static_cast<uint32_t>(
+                parameters->Get("DLSSG.BackbufferFrameID", &event.frameId));
+            ID3D12Resource* output = nullptr;
+            event.outputResult = static_cast<uint32_t>(
+                parameters->Get("DLSSG.OutputInterpolated", &output));
+            event.output = reinterpret_cast<uintptr_t>(output);
+        }
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -115,32 +134,7 @@ bool ValidTemporalSample(const Event& event) noexcept
 
 void RecordFirstSample(uintptr_t handle) noexcept
 {
-    if (!handle)
-        return;
-    for (size_t index = 0; index < kFirstSampleHandleCapacity; ++index)
-    {
-        uintptr_t current = gFirstSampleHandles[index].load(
-            std::memory_order_acquire);
-        if (current == handle)
-        {
-            gFirstSampleCounts[index].fetch_add(
-                1, std::memory_order_relaxed);
-            return;
-        }
-        if (current != 0)
-            continue;
-
-        uintptr_t empty = 0;
-        if (gFirstSampleHandles[index].compare_exchange_strong(
-                empty, handle, std::memory_order_acq_rel,
-                std::memory_order_acquire)
-            || empty == handle)
-        {
-            gFirstSampleCounts[index].fetch_add(
-                1, std::memory_order_relaxed);
-            return;
-        }
-    }
+    gFirstSamples.Record(handle);
 }
 
 bool OpenTrace() noexcept
@@ -211,12 +205,31 @@ bool RecordImpl(const NVSDK_NGX_Handle* handle,
             static_cast<uint32_t>(event.index), std::memory_order_relaxed);
         gLastPositionDenominator.store(
             static_cast<uint32_t>(event.count + 1), std::memory_order_release);
+        if (gQpcFrequency.QuadPart > 0)
+        {
+            AcquireSRWLockExclusive(&gIntervalLock);
+            if (gLastSampleQpc > 0 && event.qpc >= gLastSampleQpc)
+            {
+                const double deltaMs = static_cast<double>(event.qpc - gLastSampleQpc) * 1000.0
+                    / static_cast<double>(gQpcFrequency.QuadPart);
+                if (deltaMs > 0.0 && deltaMs <= 500.0)
+                {
+                    gIntervals[gIntervalNext++ % gIntervals.size()] = deltaMs;
+                    if (gIntervalCount < gIntervals.size())
+                        ++gIntervalCount;
+                }
+            }
+            gLastSampleQpc = event.qpc;
+            ReleaseSRWLockExclusive(&gIntervalLock);
+        }
     }
     else
     {
         gInvalidSamples.fetch_add(1, std::memory_order_relaxed);
     }
 
+    if (!gFileEnabled.load(std::memory_order_acquire))
+        return valid;
     PSLIST_ENTRY entry = InterlockedPopEntrySList(&gFreeEvents);
     if (!entry)
     {
@@ -228,6 +241,38 @@ bool RecordImpl(const NVSDK_NGX_Handle* handle,
     InterlockedPushEntrySList(&gPendingEvents, &node->link);
     return valid;
 }
+}
+
+void Initialize(const wchar_t* tempDirectory, const wchar_t* executablePath) noexcept
+{
+    uint32_t expected = 0;
+    if (!gInitializationState.compare_exchange_strong(expected, 1,
+            std::memory_order_acq_rel))
+        return;
+
+    InitializeSListHead(&gFreeEvents);
+    InitializeSListHead(&gPendingEvents);
+    for (auto& node : gEventPool)
+        InterlockedPushEntrySList(&gFreeEvents, &node.link);
+    QueryPerformanceFrequency(&gQpcFrequency);
+
+    const auto name=diagnostic_paths::FileName(executablePath?executablePath:L"",L"-intervals.csv");
+    wcsncpy_s(gFileName,name.c_str(),_TRUNCATE);
+    if (tempDirectory && *tempDirectory)
+    {
+        wcsncpy_s(gFilePath, tempDirectory, _TRUNCATE);
+        const size_t length = std::wcslen(gFilePath);
+        if (length && gFilePath[length - 1] != L'\\'
+            && gFilePath[length - 1] != L'/')
+        {
+            wcscat_s(gFilePath, L"\\");
+        }
+        wcscat_s(gFilePath, gFileName);
+    }
+    wchar_t file[2]{};
+    gFileEnabled.store(GetEnvironmentVariableW(L"RTXMFG_DIAGNOSTIC_INTERVAL_TRACE", file, 2) == 1 && file[0] == L'1',
+        std::memory_order_release);
+    gInitializationState.store(2, std::memory_order_release);
 }
 
 void Initialize(const wchar_t* tempDirectory, DWORD pid) noexcept
@@ -256,19 +301,29 @@ void Initialize(const wchar_t* tempDirectory, DWORD pid) noexcept
         }
         wcscat_s(gFilePath, gFileName);
     }
+    gFileEnabled.store(true, std::memory_order_release);
     gInitializationState.store(2, std::memory_order_release);
 }
 
 void SetEnabled(bool enabled) noexcept
 {
-    if(gEnabled.exchange(enabled, std::memory_order_acq_rel)!=enabled){
-        AcquireSRWLockExclusive(&gIntervalLock);gIntervalCount=gIntervalNext=0;ReleaseSRWLockExclusive(&gIntervalLock);
+    if (gEnabled.exchange(enabled, std::memory_order_acq_rel) != enabled)
+    {
+        AcquireSRWLockExclusive(&gIntervalLock);
+        gIntervalCount = gIntervalNext = 0;
+        gLastSampleQpc = 0;
+        ReleaseSRWLockExclusive(&gIntervalLock);
     }
 }
 
 bool Enabled() noexcept
 {
     return gEnabled.load(std::memory_order_acquire);
+}
+
+bool FileEnabled() noexcept
+{
+    return gFileEnabled.load(std::memory_order_acquire);
 }
 
 void Record(const NVSDK_NGX_Handle* handle,
@@ -280,12 +335,21 @@ void Record(const NVSDK_NGX_Handle* handle,
 bool RecordIfValidTemporalSample(const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* parameters, bool descriptorReady) noexcept
 {
-    // Route validation is required even when optional diagnostics are off.
-    // Keep its structural check independent from collecting/writing traces.
-    if(!Enabled()){
+    if (!Enabled())
+    {
         Event event{};
-        __try {if(parameters){event.countResult=uint32_t(parameters->Get("DLSSG.MultiFrameCount",&event.count));event.indexResult=uint32_t(parameters->Get("DLSSG.MultiFrameIndex",&event.index));}}
-        __except(EXCEPTION_EXECUTE_HANDLER){event.readException=true;}
+        __try
+        {
+            if (parameters)
+            {
+                event.countResult = static_cast<uint32_t>(parameters->Get("DLSSG.MultiFrameCount", &event.count));
+                event.indexResult = static_cast<uint32_t>(parameters->Get("DLSSG.MultiFrameIndex", &event.index));
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            event.readException = true;
+        }
         return ValidTemporalSample(event);
     }
     return RecordImpl(handle, parameters, descriptorReady, true);
@@ -295,7 +359,7 @@ void Flush() noexcept
 {
     if (!FullyInitialized())
         return;
-    if (Enabled())
+    if (Enabled() && FileEnabled())
         OpenTrace();
 
     PSLIST_ENTRY list = InterlockedFlushSList(&gPendingEvents);
@@ -343,12 +407,6 @@ void Flush() noexcept
             ? static_cast<double>(event.qpc - gLastWrittenQpc) * 1000000.0
                 / static_cast<double>(gQpcFrequency.QuadPart)
             : -1.0;
-        if(deltaMicroseconds>0 && deltaMicroseconds<=500000){
-            AcquireSRWLockExclusive(&gIntervalLock);
-            gIntervals[gIntervalNext++%gIntervals.size()]=deltaMicroseconds/1000.;
-            if(gIntervalCount<gIntervals.size())++gIntervalCount;
-            ReleaseSRWLockExclusive(&gIntervalLock);
-        }
         std::fprintf(gTrace,
             "%llu,%lld,%.3f,%u,0x%llX,0x%08X,%llu,0x%08X,%d,"
             "0x%08X,%d,0x%08X,%d,%.9f,%.9f,0x%08X,0x%llX,%d,%d\n",
@@ -390,10 +448,8 @@ Snapshot ReadSnapshot() noexcept
         gLastPositionDenominator.load(std::memory_order_acquire);
     for (size_t index = 0; index < kFirstSampleHandleCapacity; ++index)
     {
-        snapshot.firstSampleCounters[index].handle =
-            gFirstSampleHandles[index].load(std::memory_order_acquire);
-        snapshot.firstSampleCounters[index].samples =
-            gFirstSampleCounts[index].load(std::memory_order_relaxed);
+        snapshot.firstSampleCounters[index].handle = gFirstSamples.Handle(index);
+        snapshot.firstSampleCounters[index].samples = gFirstSamples.Samples(index);
     }
     return snapshot;
 }
@@ -409,10 +465,23 @@ const wchar_t* FilePath() noexcept
 }
 }
 
-extern "C" __declspec(dllexport) BOOL WINAPI MfgUnlockSetIntervalLogging(BOOL enabled){temporal_interval_trace::SetEnabled(enabled!=FALSE);return TRUE;}
-extern "C" __declspec(dllexport) uint32_t WINAPI MfgUnlockReadIntervals(double* values,uint32_t capacity){
- if(!values || !capacity)return 0;
- using namespace temporal_interval_trace;
- AcquireSRWLockShared(&gIntervalLock);const auto count=(std::min)(capacity,gIntervalCount);
- for(uint32_t i=0;i<count;++i)values[i]=gIntervals[(gIntervalCount==gIntervals.size()?gIntervalNext+i:i)%gIntervals.size()];ReleaseSRWLockShared(&gIntervalLock);return count;
+extern "C" __declspec(dllexport) BOOL WINAPI MfgUnlockSetIntervalLogging(BOOL enabled)
+{
+    temporal_interval_trace::SetEnabled(enabled != FALSE);
+    return TRUE;
+}
+
+extern "C" __declspec(dllexport) uint32_t WINAPI MfgUnlockReadIntervals(double* values, uint32_t capacity)
+{
+    if (!values || !capacity)
+        return 0;
+    using namespace temporal_interval_trace;
+    AcquireSRWLockShared(&gIntervalLock);
+    const uint32_t count = (std::min)(capacity, gIntervalCount);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        values[i] = gIntervals[(gIntervalCount == gIntervals.size() ? gIntervalNext + i : i) % gIntervals.size()];
+    }
+    ReleaseSRWLockShared(&gIntervalLock);
+    return count;
 }

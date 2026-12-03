@@ -1,4 +1,5 @@
 #include "xess_provider.h"
+#include "dx_system_loader.h"
 #include "inputs.h"
 #include "turing_unlock.h"
 #include "bridge_format.h"
@@ -23,10 +24,14 @@
 #include "xess_queue_sync.h"
 #include "xess_queue_contract.h"
 #include "config.h"
+#include "../vendor/xemfg-reference/xemfg_dynamic.h"
+#include "../vendor/xemfg-reference/xemfg_window.h"
 #include "menu.h"
 #include "log.h"
 #include "runtime_errors.h"
 #include "hud_capture.h"
+#include "dlss_nr.h"
+#include "low_fps_stability.h"
 #include <vulkan/vulkan_win32.h>
 #include <dxgi1_5.h>
 #include <mutex>
@@ -82,7 +87,7 @@ std::unordered_map<VkRenderPass,VkRenderPass> passVariants;
 struct Input {
  std::unique_ptr<Snapshot> snapshot=std::make_unique<Snapshot>();VkSemaphore available{};VkFence submittedFence{};
  std::unordered_set<VkCommandBuffer> commands;bool recorded{},submitted{},valid{},used{},colorUsed{};
- uint64_t order{},epoch{},retired{};uint32_t cameraToken{};uint32_t dw{},dh{},mw{},mh{},producerFamily=UINT32_MAX;int flags{};
+ uint64_t order{},epoch{},retired{},slInputFenceValue{};uint32_t cameraToken{};uint32_t dw{},dh{},mw{},mh{},producerFamily=UINT32_MAX;int flags{};
  xefg_swapchain_frame_constant_data_t constants{};
  sl::Constants slConstants{};
 };
@@ -93,9 +98,10 @@ xess_bridge::InputDimensions inputDimensions;
 xess_bridge::InputDimensions presentedDimensions;
 double ClockMs(){static const double scale=[](){LARGE_INTEGER frequency{};QueryPerformanceFrequency(&frequency);return 1000./double(frequency.QuadPart);}();LARGE_INTEGER now{};QueryPerformanceCounter(&now);return now.QuadPart*scale;}
 struct Samples {double sum{},maximum{};uint32_t count{};void Add(double ms){sum+=ms;maximum=(std::max)(maximum,ms);++count;}double Mean()const{return count?sum/count:0.;}};
-struct BridgeTimings {Samples acquireRetire,sleep,uploadRetire,tagCPU,presentCPU;};
+struct BridgeTimings {Samples acquireRetire,sleep,uploadRetire,tagCPU,presentCPU;double lastSleepMs{},lastPresentMs{};};
 BridgeTimings timings;
 uint32_t timingReportsLeft=3;
+float bridgeFrameMsEma=16.667f;
 template<class T>T Fn(const char* name){return gd?(T)gd(device,name):nullptr;}
 VKAPI_ATTR VkResult VKAPI_CALL CreatePool(VkDevice d,const VkCommandPoolCreateInfo* ci,const VkAllocationCallbacks* a,VkCommandPool* out){
  std::lock_guard<std::recursive_mutex> guard(lock);auto result=Fn<PFN_vkCreateCommandPool>("vkCreateCommandPool")(d,ci,a,out);
@@ -107,11 +113,11 @@ VKAPI_ATTR VkResult VKAPI_CALL AllocateCommands(VkDevice d,const VkCommandBuffer
  return result;
 }
 void ForgetPoolCommands(VkCommandPool pool,bool erase){
- for(auto it=commandPools.begin();it!=commandPools.end();)if(it->second==pool){auto cmd=it->first;XessForget(cmd);HudCaptureForgetCommand(cmd);ForgetCommand(cmd);if(erase)it=commandPools.erase(it);else ++it;}else ++it;
+ for(auto it=commandPools.begin();it!=commandPools.end();)if(it->second==pool){auto cmd=it->first;XessForget(cmd);HudCaptureForgetCommand(cmd);DlssNrFinishedForgetCommand(cmd);ForgetCommand(cmd);if(erase)it=commandPools.erase(it);else ++it;}else ++it;
 }
 VKAPI_ATTR void VKAPI_CALL FreeCommands(VkDevice d,VkCommandPool pool,uint32_t count,const VkCommandBuffer* cmds){
  std::lock_guard<std::recursive_mutex> guard(lock);
- if(d==device && cmds)for(uint32_t n=0;n<count;++n){XessForget(cmds[n]);commandPools.erase(cmds[n]);}
+ if(d==device && cmds)for(uint32_t n=0;n<count;++n){XessForget(cmds[n]);DlssNrFinishedForgetCommand(cmds[n]);commandPools.erase(cmds[n]);}
  Fn<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(d,pool,count,cmds);
 }
 VKAPI_ATTR void VKAPI_CALL DestroyPool(VkDevice d,VkCommandPool pool,const VkAllocationCallbacks* a){
@@ -180,7 +186,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CopyableImage(VkDevice d,const VkImageCreateInfo*
  return result;
 }
 bool MakeFrame(Chain& c,Frame& f,VkImageUsageFlags usage){
- if(!NativeImage(c.extent,c.format,usage|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,f.image,f.memory) ||
+ if(!NativeImage(c.extent,c.format,usage|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,f.image,f.memory) ||
     !bridge.CreateImage(c.extent.width,c.extent.height,c.dxFormat,c.format,f.transport) || !bridge.CreateFence(f.uploaded))return false;
  VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};ai.commandPool=c.pool;ai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ai.commandBufferCount=1;
  VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};fi.flags=VK_FENCE_CREATE_SIGNALED_BIT;
@@ -199,7 +205,7 @@ void DestroyInput(Input& in){
 void DestroyInputs(){
  resumeHistory={};ResetFrameCameraHistory();
  inputDimensions={};
- presentedDimensions={};timings={};timingReportsLeft=3;
+ presentedDimensions={};timings={};timingReportsLeft=3;bridgeFrameMsEma=16.667f;
  for(auto& in:inputs)DestroyInput(in);
 }
 void DestroyFrameCopies(Chain& c){
@@ -305,7 +311,9 @@ VKAPI_ATTR VkResult VKAPI_CALL Acquire(VkDevice d,VkSwapchainKHR sc,uint64_t tim
  // The acquire signal is already submitted. XeLL can pace without holding the
  // graphics queue hostage. Keep the provider lock for SDK lifecycle/marker order.
  queueGuard.Unlock();
- if(attached && (!sdkFailed || sdk.IsDLSS())){uint32_t id=uint32_t((f.epoch-1)%UINT32_MAX)+1;double sleepStart=ClockMs();if(!sdk.Sleep(id,Rt().fpsCap.load(std::memory_order_relaxed)))SdkError(false);timings.sleep.Add(ClockMs()-sleepStart);if(!sdk.Marker(id,XELL_SIMULATION_START))SdkError(false);}
+ if(attached && (!sdkFailed || sdk.IsDLSS())){uint32_t id=uint32_t((f.epoch-1)%UINT32_MAX)+1;double sleepStart=ClockMs();if(!sdk.Sleep(id,Rt().fpsCap.load(std::memory_order_relaxed)))SdkError(false);const double sleepMs=ClockMs()-sleepStart;timings.sleep.Add(sleepMs);timings.lastSleepMs=sleepMs;if(!sdk.Marker(id,XELL_SIMULATION_START))SdkError(false);}
+ DlssNrFinishedImageAcquired(f.image);
+ HudCaptureAcquireImage(f.image);
  HudCaptureBeginFrame(f.epoch);return VK_SUCCESS;
 }
 VKAPI_ATTR VkResult VKAPI_CALL Acquire2(VkDevice d,const VkAcquireNextImageInfoKHR* info,uint32_t* index){
@@ -402,7 +410,7 @@ void XessDeviceReady(VkInstance i,VkPhysicalDevice p,VkDevice d,uint32_t f,PFN_v
  }
  if(!graphicsQueue){Error(RuntimeErrors::Code::ProviderInit,"XeSS selected graphics queue unavailable");return;}
  ready=bridge.Initialize(i,p,d,g,get,true);if(!ready){Error(RuntimeErrors::Code::ProviderInit,bridge.Error(),bridge.NativeResult());return;}
- D3D12_COMMAND_QUEUE_DESC desc{};desc.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
+ D3D12_COMMAND_QUEUE_DESC desc{};desc.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;desc.Priority=D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
  ready=Dx(bridge.Native()->CreateCommandQueue(&desc,__uuidof(ID3D12CommandQueue),(void**)&dxQueue),"XeSS direct queue creation") &&
        Dx(bridge.Native()->CreateFence(0,D3D12_FENCE_FLAG_NONE,__uuidof(ID3D12Fence),(void**)&dxDone),"XeSS retirement fence creation");
  nativeDxQueue=dxQueue;
@@ -520,7 +528,7 @@ VkResult XessCreateSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR* ci,const
  IDXGIFactory4* factory{};IDXGISwapChain1* dx{};
  DXGI_SWAP_CHAIN_DESC1 desc{};desc.Width=c.extent.width;desc.Height=c.extent.height;desc.Format=c.dxFormat;
  desc.SampleDesc.Count=1;desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;desc.BufferCount=3;desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
- if(!Dx(CreateDXGIFactory1(__uuidof(IDXGIFactory4),(void**)&factory),"XeSS DXGI factory")){sdk.Shutdown();sdkAvailable=false;chain.reset();return fallback();}
+ if(!Dx(SystemCreateDXGIFactory1(__uuidof(IDXGIFactory4),(void**)&factory),"XeSS DXGI factory")){sdk.Shutdown();sdkAvailable=false;chain.reset();return fallback();}
  IDXGIFactory5* features{};BOOL tearing=FALSE;
  if(SUCCEEDED(factory->QueryInterface(__uuidof(IDXGIFactory5),(void**)&features))){
   if(SUCCEEDED(features->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,&tearing,sizeof(tearing))))c.allowTearing=tearing!=FALSE;
@@ -575,7 +583,20 @@ bool XessPrepare(VkCommandBuffer cmd,VkImage depthImage,VkImage motionImage,uint
   Error(RuntimeErrors::Code::InputInvalid,"Active DLSS rectangle exceeds the tracked input allocation");return false;
  }
  Input* selected=nullptr;auto completed=dxDone->GetCompletedValue();
- for(auto& in:inputs)if(!in.recorded && in.retired<=completed && (!in.used || (in.submittedFence && Fn<PFN_vkGetFenceStatus>("vkGetFenceStatus")(device,in.submittedFence)==VK_SUCCESS))){selected=&in;break;}
+ if(completed==UINT64_MAX){Error(RuntimeErrors::Code::VulkanDevice,"DX12 device removed while selecting bridge input slot",DXGI_ERROR_DEVICE_REMOVED);return false;}
+ ID3D12Fence* slFence=sdk.IsDLSS()?sdk.InputFence():nullptr;
+ const uint64_t slCompleted=slFence?slFence->GetCompletedValue():UINT64_MAX;
+ if(slFence && slCompleted==UINT64_MAX){Error(RuntimeErrors::Code::VulkanDevice,"DX12 device removed while polling DLSSG input fence",DXGI_ERROR_DEVICE_REMOVED);return false;}
+ for(auto& in:inputs)if(!in.recorded && in.retired<=completed && (!in.used || (in.submittedFence && Fn<PFN_vkGetFenceStatus>("vkGetFenceStatus")(device,in.submittedFence)==VK_SUCCESS)) && (!slFence || !in.slInputFenceValue || slCompleted>=in.slInputFenceValue)){selected=&in;break;}
+ if(!selected && slFence && dxEvent){
+  Input* oldest=nullptr;
+  for(auto& in:inputs)if(!in.recorded && in.retired<=completed && (!in.used || (in.submittedFence && Fn<PFN_vkGetFenceStatus>("vkGetFenceStatus")(device,in.submittedFence)==VK_SUCCESS)) && in.slInputFenceValue){
+   if(!oldest || in.slInputFenceValue<oldest->slInputFenceValue)oldest=&in;
+  }
+  if(oldest && SUCCEEDED(slFence->SetEventOnCompletion(oldest->slInputFenceValue,dxEvent)) && WaitForSingleObject(dxEvent,500)==WAIT_OBJECT_0){
+   selected=oldest;
+  }
+ }
  if(!selected){Error(RuntimeErrors::Code::InputInvalid,"XeSS input slots still in use; no snapshot overwritten");return false;}
  auto& in=*selected;
  // The exclusive depth scratch buffer stays on its actual producer family.
@@ -609,7 +630,7 @@ bool XessPrepare(VkCommandBuffer cmd,VkImage depthImage,VkImage motionImage,uint
  auto scale=MvecScaleForStreamline(sx,sy,mw,mh,true);in.slConstants.mvecScale={scale.x,scale.y};
  in.slConstants.depthInverted=sl::Boolean::eTrue;in.slConstants.cameraMotionIncluded=sl::Boolean::eTrue;
  in.slConstants.motionVectors3D=sl::Boolean::eFalse;in.slConstants.motionVectorsJittered=sl::Boolean::eFalse;
- in.slConstants.minRelativeLinearDepthObjectSeparation=Rt().depthSeparation.load(std::memory_order_relaxed);
+ in.slConstants.minRelativeLinearDepthObjectSeparation=EffectiveDepthSeparation(Rt().depthSeparation.load(std::memory_order_relaxed),bridgeFrameMsEma);
  in.cameraToken=uint32_t(inputSerial+1);
  if(!PrepareFrameCamera(in.cameraToken,in.slConstants,float(chain->extent.width)/chain->extent.height,true,in.slConstants.reset==sl::Boolean::eTrue))return false;
  if(Cfg().cameraSource==CameraSource::Derived || Cfg().cameraAudit)RecordRenderReprojection(cmd,in.cameraToken,depthImage,ds.format,motionImage,ms.format,dw,dh,ds.layout,ms.layout,in.slConstants,depthOrigin.x,depthOrigin.y,motionOrigin.x,motionOrigin.y);
@@ -667,33 +688,113 @@ VkResult XessPresent(VkQueue q,const VkPresentInfoKHR* pi){
  if(!virtualList)return Fn<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(q,pi);
  if(!XessValidatePresentQueue(q,pi))return VK_ERROR_FEATURE_NOT_PRESENT;
  auto& c=*chain;if(!pi->pImageIndices || pi->pImageIndices[0]>=c.frames.size() || pi->waitSemaphoreCount>64)return VK_ERROR_INITIALIZATION_FAILED;
+ const double retireStart=ClockMs();
  auto& f=c.frames[pi->pImageIndices[0]];if(!f.acquired || !Retire(f.retired))return VK_ERROR_DEVICE_LOST;
- double uploadStart=ClockMs();if(!Vk(Fn<PFN_vkWaitForFences>("vkWaitForFences")(device,1,&f.fence,VK_TRUE,5000000000ull),"XeSS upload command retirement"))return VK_ERROR_DEVICE_LOST;timings.uploadRetire.Add(ClockMs()-uploadStart);
+ const double uploadStart=ClockMs();
+ if(!Vk(Fn<PFN_vkWaitForFences>("vkWaitForFences")(device,1,&f.fence,VK_TRUE,5000000000ull),"XeSS upload command retirement"))return VK_ERROR_DEVICE_LOST;
+ const double uploadWaitMs=ClockMs()-uploadStart;
+ timings.uploadRetire.Add(uploadWaitMs);
  Input* in=nullptr;std::vector<Input*> drain;
  for(auto& candidate:inputs)if(candidate.recorded && candidate.submitted){
   if(!candidate.epoch || candidate.epoch<=f.epoch){drain.push_back(&candidate);if((!candidate.epoch || candidate.epoch==f.epoch) && (!in || candidate.order<in->order))in=&candidate;}
  }
- bool haveHud=HudCaptureResource().resource!=nullptr && HudCaptureFrameIndex()==f.epoch;
+ const auto hudRes=HudCaptureResourceForFrame(f.epoch,f.image);
+ const bool haveHud=hudRes.resource!=nullptr;
+ const bool haveColor=haveHud || (f.image!=VK_NULL_HANDLE);
+ const bool recentInput=HasRecentDLSSInput() || (in && in->valid && in->epoch==f.epoch && DLSSInputAgeMs()<=1000ull);
  bool off=Rt().fgUserOff.load();uint32_t multiplier=Rt().frames;bool requestOff{};
  if(ConsumeMenuRequest(requestOff,multiplier)){off=requestOff;Rt().fgUserOff=off;}
- multiplier=(std::max)(1u,(std::min)(multiplier,(std::max)(1u,sdk.MaxInterpolations())));Rt().frames=multiplier;
- Rt().maxFrames=(std::max)(1u,sdk.MaxInterpolations());
- if(attached && !sdkFailed && !sdk.SetInterpolations(multiplier))SdkError(false);
- UpdateMenuRuntime(off,multiplier);
- bool generate=attached && !sdkFailed && in && in->valid && haveHud && !off && HasRecentDLSSInput();
+ bool generate=attached && !sdkFailed && in && in->valid && haveColor && !off && recentInput;
  if(in && in->epoch==0 && drain.size()!=1)generate=false;
+ const uint32_t maxFrames=(std::max)(1u,sdk.MaxInterpolations());
+ const bool dynMfg=sdk.DynamicMfgSupported();
+ Rt().dynamicMfgSupported.store(dynMfg,std::memory_order_relaxed);
+ static xemfg_standalone::DynamicFrames dynCtrl{};static uint32_t lastActiveGen=0;
+ static LARGE_INTEGER qpcFreq{},prevQpc{};
+ static ULONGLONG lastRefreshQueryTick=0;static uint32_t cachedRefreshHz=0;
+ if(!qpcFreq.QuadPart)QueryPerformanceFrequency(&qpcFreq);
+ LARGE_INTEGER nowQpc{};QueryPerformanceCounter(&nowQpc);
+ double frameMs=16.667;
+ if(prevQpc.QuadPart && qpcFreq.QuadPart && nowQpc.QuadPart>prevQpc.QuadPart)
+  frameMs=double(nowQpc.QuadPart-prevQpc.QuadPart)*1000.0/double(qpcFreq.QuadPart);
+ prevQpc=nowQpc;
+ if(frameMs>0.5 && frameMs<250.0)bridgeFrameMsEma=bridgeFrameMsEma*0.9f+float(frameMs)*0.1f;
+ const double nowMs=qpcFreq.QuadPart?double(nowQpc.QuadPart)*1000.0/double(qpcFreq.QuadPart):double(GetTickCount64());
+ const bool dynRequested=attached && Rt().dynamicFG.load(std::memory_order_relaxed);
+ if(dynRequested && sdk.IsDLSS()){
+  if(dynMfg)multiplier=maxFrames;
+  else multiplier=(std::clamp)(multiplier,1u,maxFrames);
+  Rt().dynamicActiveFrames.store(multiplier,std::memory_order_relaxed);
+ }else if(dynRequested && maxFrames>=2){
+  const ULONGLONG nowTick=GetTickCount64();
+  if(!cachedRefreshHz || nowTick-lastRefreshQueryTick>=2000){
+   lastRefreshQueryTick=nowTick;
+   const uint32_t hz=xemfg_standalone::WindowRefreshHz(c.window);
+   cachedRefreshHz=hz?hz:EffectiveRefreshRateHz();
+  }
+  xemfg_standalone::DynamicSettings ds{};
+  ds.enabled=generate;
+  ds.maxFrames=(std::clamp)(maxFrames+1u,2u,6u);
+  ds.targetFps=EffectiveDynamicTargetFps(Rt().dynamicTargetFPS.load(std::memory_order_relaxed),cachedRefreshHz,Rt().vrrMode.load(std::memory_order_relaxed));
+  ds.rounding=1;
+  ds.allow1x=true;
+  ds.targetAsCap=false;
+  ds.limitFps=0u; // FPSCap is a rendered-rate limit, not an output-rate ceiling for Dynamic FG.
+  xemfg_standalone::DynamicFrames::Frame df{};
+  df.nowMs=nowMs;
+  df.frameMs=frameMs;
+  df.sleepMs=timings.lastSleepMs;
+  df.presentMs=timings.lastPresentMs;
+  df.refreshFps=double(cachedRefreshHz);
+  df.focus=xemfg_standalone::WindowFocus(c.window);
+  df.frames=lastActiveGen?(lastActiveGen+1u):1u;
+  const uint32_t nextPresented=dynCtrl.Update(df,ds);
+  if(generate && nextPresented<=1u){
+   generate=false;
+   multiplier=1u;
+   lastActiveGen=0u;
+   Rt().dynamicActiveFrames.store(0u,std::memory_order_relaxed);
+  }else if(generate){
+   multiplier=(std::clamp)(nextPresented-1u,1u,maxFrames);
+   lastActiveGen=multiplier;
+   Rt().dynamicActiveFrames.store(multiplier,std::memory_order_relaxed);
+  }else{
+   lastActiveGen=0u;
+   Rt().dynamicActiveFrames.store(0u,std::memory_order_relaxed);
+  }
+  timings.lastSleepMs=0.0;
+ }else{
+  dynCtrl.Reset();
+  lastActiveGen=0u;
+  const uint32_t manualFrames=(std::clamp)(multiplier,1u,maxFrames);
+  multiplier=manualFrames;
+  Rt().frames=manualFrames;
+  Rt().dynamicActiveFrames.store(manualFrames,std::memory_order_relaxed);
+ }
+ multiplier=(std::max)(1u,(std::min)(multiplier,maxFrames));
+ if(!attached || (!sdk.IsDLSS() && !dynRequested) || (sdk.IsDLSS() && !(dynRequested && dynMfg)))Rt().frames=multiplier;
+ Rt().maxFrames=(std::max)(1u,sdk.MaxInterpolations());
+ {static uint32_t lastMultiplier=0;
+  if(attached && lastMultiplier && multiplier!=lastMultiplier)Log("XeSS multiplier changed live: %ux -> %ux",lastMultiplier+1,multiplier+1);
+  lastMultiplier=attached?multiplier:0;}
+ if(attached && !sdkFailed && !sdk.SetInterpolations(multiplier))SdkError(false);
+ UpdateMenuRuntime(off,Rt().frames);
+ (void)0;
+ // epoch 0 handled above
  // Loading/menu screens have no SR input and need no HUD-less gameplay frame.
  // Report a missing HUD capture only when a real, valid SR input exists.
  static ULONGLONG missingHudSince=0,missingInputSince=0;
  const auto inputNow=GetTickCount64();
- if(attached && !off && in && in->valid && !haveHud){
+ if(attached && !off && inputSerial>10 && in && in->valid && !haveColor){
   if(!missingHudSince)missingHudSince=inputNow;
-  if(inputNow-missingHudSince>=500)Error(RuntimeErrors::Code::InputInvalid,"HUD-less post-tone-map pass missing for over 500 ms; waiting for a matching current-frame snapshot, native rendering and menu continue");
- }else{missingHudSince=0;if(haveHud)RuntimeErrors::ClearError(RuntimeErrors::Code::InputInvalid);}
- if(attached && !off && !in && haveHud){
+  if(inputNow-missingHudSince>=3000)Error(RuntimeErrors::Code::InputInvalid,"HUD-less post-tone-map pass missing for over 3 seconds; waiting for a matching current-frame snapshot, native rendering and menu continue");
+ }else{missingHudSince=0;if(haveColor)RuntimeErrors::ClearError(RuntimeErrors::Code::InputInvalid);}
+ // Never report InputMissing during startup logos, main menu, or initial loading screens
+ // (before any 3D DLSS input has been seen in this session, or when no 3D HUD-less pass is active).
+ if(attached && !off && inputSerial>0 && !in && haveHud){
   if(!missingInputSince)missingInputSince=inputNow;
-  if(inputNow-missingInputSince>=15000)Error(RuntimeErrors::Code::InputMissing,"No captured DLSS depth/MV inputs for 15 seconds while final-color rendering continues; verify in-game DLSS and other upscaling hooks");
- }else{missingInputSince=0;if(off || (in && in->valid))RuntimeErrors::ClearError(RuntimeErrors::Code::InputMissing);}
+  if(inputNow-missingInputSince>=15000)Error(RuntimeErrors::Code::InputMissing,"No captured DLSS depth/MV inputs for 15 seconds while 3D rendering continues; verify in-game DLSS and other upscaling hooks");
+ }else{missingInputSince=0;if(off || inputSerial==0 || !haveHud || (in && in->valid))RuntimeErrors::ClearError(RuntimeErrors::Code::InputMissing);}
  static bool lastEligible=false;static uint32_t resetStreak=0;
  if(generate)resetStreak=in->constants.resetHistory?resetStreak+1:0;else resetStreak=0;
  if(generate!=lastEligible || (generate && resetStreak==60)){
@@ -703,7 +804,7 @@ VkResult XessPresent(VkQueue q,const VkPresentInfoKHR* pi){
  VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
  if(!Vk(Fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(f.command,&begin),"XeSS upload command begin"))return VK_ERROR_DEVICE_LOST;
  auto barrier=Fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");auto copy=Fn<PFN_vkCmdCopyImage>("vkCmdCopyImage");
- if(generate){auto hud=HudCaptureResource();SnapshotInput color{(VkImage)hud.resource,c.format,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_USAGE_TRANSFER_SRC_BIT,c.extent,{0,0}};
+ if(generate){SnapshotInput color{haveHud?(VkImage)hudRes.resource:f.image,c.format,haveHud?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_USAGE_TRANSFER_SRC_BIT,c.extent,{0,0}};
   if(!in->snapshot->RecordColor(f.command,color,family,!in->colorUsed))generate=false;}
  VkImageMemoryBarrier bs[2]{};for(auto& b:bs){b.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;b.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};}
  bs[0].image=f.image;bs[0].oldLayout=VK_IMAGE_LAYOUT_GENERAL;bs[0].newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -770,8 +871,16 @@ VkResult XessPresent(VkQueue q,const VkPresentInfoKHR* pi){
  if(Cfg().antiTearing && attached && sdk.IsDLSS() && !sdk.VSyncSupported() && !unsupportedVSyncLogged){
   unsupportedVSyncLogged=true;Log("DLSS-G runtime does not report application VSync support; using SyncInterval=0 so the SL pacer controls delivery");
  }
- const UINT presentFlags=!interval && c.allowTearing?DXGI_PRESENT_ALLOW_TEARING:0;
- double presentStart=ClockMs();HRESULT presented=attached?sdk.Present(interval,presentFlags):c.dx->Present(interval,presentFlags);timings.presentCPU.Add(ClockMs()-presentStart);
+ const bool allowTearingNow=!interval && c.allowTearing && !Cfg().antiTearing && !Rt().vrrMode.load(std::memory_order_relaxed);
+ const UINT presentFlags=allowTearingNow?DXGI_PRESENT_ALLOW_TEARING:0;
+ double presentStart=ClockMs();HRESULT presented=attached?sdk.Present(interval,presentFlags):c.dx->Present(interval,presentFlags);const double presentMs=ClockMs()-presentStart;timings.presentCPU.Add(presentMs);timings.lastPresentMs=presentMs;
+ if(attached && sdk.IsDLSS() && generate && in){const uint64_t fv=sdk.InputFenceValue();if(fv)in->slInputFenceValue=fv;}
+ static double lastSlowNrTraceMs{};
+ if(frameMs>=180.0 && frameMs<=1200.0 && nowMs-lastSlowNrTraceMs>=1000.0 && LiveDlssNrSettings().enabled){
+  lastSlowNrTraceMs=nowMs;
+  Log("DLSS-NR bridge timing: frameMs=%.2f acquireRetireMs=%.2f presentRetireMs=%.2f uploadFenceMs=%.2f dxgiPresentMs=%.2f fg=%d",
+      frameMs,timings.acquireRetire.maximum,uploadStart-retireStart,uploadWaitMs,presentMs,int(generate));
+ }
  // Read the presentation diagnostic before the final marker can replace it.
  auto presentationStatus=sdk.Status();
  resumeHistory.Presented(f.epoch,generate,presented==S_OK);
@@ -788,7 +897,7 @@ VkResult XessPresent(VkQueue q,const VkPresentInfoKHR* pi){
  static ULONGLONG nativeSince=0;auto now=GetTickCount64();
  if(generate && measured && actual.framesPresented<=1){if(!nativeSince)nativeSince=now;}else nativeSince=0;
  if(generate && measured && (sdk.IsDLSS()?actual.frameGenResult!=0:actual.frameGenResult<0))Error(RuntimeErrors::Code::ProviderState,sdk.IsDLSS()?"DLSSG DX12 reported a nonzero status bitmask; check bridge telemetry":"XeSS interpolation failed",actual.frameGenResult);
- else if(generate && measured && nativeSince && now-nativeSince>=2000)Error(RuntimeErrors::Code::ProviderState,"Bridge FG is enabled but has presented only native frames for over 2 seconds; check SDK result and history reset in the log",actual.frameGenResult);
+ else if(generate && measured && inputSerial>=60 && nativeSince && now-nativeSince>=5000)Error(RuntimeErrors::Code::ProviderState,"Bridge FG is enabled but has presented only native frames for over 5 seconds; check SDK result and history reset in the log",actual.frameGenResult);
  else if(generate && measured){RuntimeErrors::ClearError(RuntimeErrors::Code::InputInvalid);RuntimeErrors::ClearError(RuntimeErrors::Code::ProviderState);}
  if(pi->pResults)pi->pResults[0]=SUCCEEDED(presented)?VK_SUCCESS:VK_ERROR_DEVICE_LOST;
  return Dx(presented,"XeSS DXGI presentation")?VK_SUCCESS:VK_ERROR_DEVICE_LOST;
@@ -800,6 +909,7 @@ void RequestBridgeRestart(FGProvider provider,int preset){
  if(restartRequest.Request(provider==FGProvider::XeSS,unsigned(preset)))Log("FG restart queued; game will recreate presentation at the next acquire");
 }
 bool BridgeRestartPending(){return restartRequest.Pending();}
+bool XessSdkSleepActive(){std::lock_guard<std::recursive_mutex> guard(lock);return chain && attached && (!sdkFailed || sdk.IsDLSS());}
 void XessCaptureLock(){lock.lock();}
 void XessCaptureUnlock(){lock.unlock();}
 }

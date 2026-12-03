@@ -61,6 +61,31 @@ bool Live(const Owner& o) noexcept {
   Value(o.presenter+0x340,hardware) && hardware==0 &&
   Value(o.presenter+0x341,software) && software==1;
 }
+// Measured 2026-11-07 (2x, 200 Hz): the game thread presents the generated frame at once
+// (R), the SDK's pacer thread starts the batch only when interpolation finished (~R+11 ms)
+// and then targets batchStart+interval, so the real frame left ~R+19 ms, 0.5 ms before the
+// next generated one (display 9/4 ms). Output k of n is therefore anchored to R:
+// R + k*base/n, base = smoothed interval between generated presents. Waiting stays on the
+// SDK's own pacer thread; the game thread is never held.
+std::atomic<int64_t> anchor{0},anchorBase{0};std::atomic<bool> anchorLogged{false};
+void RecordGenerated(int64_t now) noexcept {
+ const int64_t last=anchor.load(std::memory_order_relaxed);
+ if(last && now-last<2000000)return;   // MFG: further generated outputs of the same batch
+ if(last){const int64_t d=now-last,b=anchorBase.load(std::memory_order_relaxed);
+  anchorBase.store(d>2000000 && d<100000000?(b?(b*7+d)/8:d):0,std::memory_order_relaxed);}
+ anchor.store(now,std::memory_order_release);
+}
+// True: deadline replaced by the anchored one.
+bool AnchoredDeadline(uint32_t index,uint32_t total,int64_t now,int64_t& deadline) noexcept {
+ const int64_t r=anchor.load(std::memory_order_acquire),base=anchorBase.load(std::memory_order_relaxed);
+ if(!r || !base || now-r>base || now<r)return false;   // stale anchor: keep the estimator
+ const int64_t interval=base/int64_t(total);
+ int64_t target=r+interval*int64_t(index);
+ if(target<now)target=now;if(target>now+interval)target=now+interval;
+ deadline=target;
+ if(!anchorLogged.exchange(true))Log("XeSS output pacing: outputs anchored to the generated present; outputs=%u interval=%.2f ms",total,interval/1e6);
+ return true;
+}
 __declspec(noinline) int64_t* Hook(void* timing,int64_t* output,const void* record,const void* summary,uint32_t index,uint32_t total) {
  const auto caller=uintptr_t(_ReturnAddress());
  auto* result=original(timing,output,record,summary,index,total);
@@ -81,7 +106,8 @@ __declspec(noinline) int64_t* Hook(void* timing,int64_t* output,const void* reco
      if(!current->retired.load(std::memory_order_acquire)){
       if(index==1)current->clock.Observe(frame,total,batchStart);
       if(current->clock.Plan(frame,total,index,now,plan)){
-       *output=plan.deadline;
+       int64_t anchored{};
+       (void)anchored;*output=plan.deadline;
        const unsigned diagnostic=current->diagnostics.fetch_add(1,std::memory_order_relaxed);
        if(diagnostic==0)Log("XeSS output pacing: first owned deadline adjusted; outputs=%u intervalNs=%lld",total,(long long)plan.interval);
        else if(DebugLoggingEnabled() && diagnostic<12)
@@ -126,6 +152,8 @@ __declspec(noinline) HRESULT HookPresent(void* presenter,UINT sync,UINT flags,ui
    }
   }catch(...){}
  }
+ if(generated && !sync){try{auto current=std::atomic_load_explicit(&owner,std::memory_order_acquire);
+   if(current && uintptr_t(presenter)==current->presenter && !current->retired.load(std::memory_order_acquire))RecordGenerated(NowNs());}catch(...){}}
  SetLastError(error);return originalPresent(presenter,sync,flags,frame,parameters,resource,generated);
 }
 }

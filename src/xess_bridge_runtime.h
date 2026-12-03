@@ -72,6 +72,7 @@ private:
   bool tagged_{};
   bool enabled_{};
   bool enabledKnown_{};
+  bool tensorBackend_{};
 #define XESS_FN(name) decltype(&name) p_##name{}
   XESS_FN(xellD3D12CreateContext); XESS_FN(xellDestroyContext);
   XESS_FN(xellSetSleepMode); XESS_FN(xellSleep); XESS_FN(xellAddMarkerData);

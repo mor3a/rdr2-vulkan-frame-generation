@@ -1,5 +1,6 @@
 #include "xess_bridge_device.h"
 #include "bridge_format.h"
+#include "dx_system_loader.h"
 #include <cstring>
 
 namespace fgvk::xess_bridge {
@@ -30,12 +31,12 @@ bool Device::Initialize(VkInstance instance,VkPhysicalDevice physical,VkDevice v
   if(id.deviceNodeMask!=1)return Fail("Bridge currently requires a single-node Vulkan adapter");
   LUID luid{};static_assert(sizeof(luid)==VK_LUID_SIZE);std::memcpy(&luid,id.deviceLUID,sizeof(luid));
   IDXGIFactory4* factory=nullptr;
-  HRESULT hr=CreateDXGIFactory1(__uuidof(IDXGIFactory4),(void**)&factory);
+  HRESULT hr=fgvk::SystemCreateDXGIFactory1(__uuidof(IDXGIFactory4),(void**)&factory);
   if(FAILED(hr))return Fail("DXGI factory creation failed",hr);
   IDXGIAdapter1* adapter=nullptr;
   hr=factory->EnumAdapterByLuid(luid,__uuidof(IDXGIAdapter1),(void**)&adapter);factory->Release();
   if(FAILED(hr))return Fail("No DXGI adapter matches the game's Vulkan device LUID",hr);
-  hr=D3D12CreateDevice(adapter,D3D_FEATURE_LEVEL_12_0,__uuidof(ID3D12Device),(void**)&dx_);adapter->Release();
+  hr=fgvk::SystemD3D12CreateDevice(adapter,D3D_FEATURE_LEVEL_12_0,__uuidof(ID3D12Device),(void**)&dx_);adapter->Release();
   if(FAILED(hr)){dx_=nullptr;return Fail("Matched adapter cannot create a DirectX12 device",hr);}
   vk_=vk;physical_=physical;error_="";nativeResult_=0;return true;
 }

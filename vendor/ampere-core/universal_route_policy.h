@@ -67,6 +67,7 @@ enum class Failure : uint32_t
     eAdapterNotVerified = 12,
     eMidpointNotReady = 13,
     eWrapperChangedAfterCreate = 14,
+    eAwaitingOptionsRequest = 15,
 };
 
 struct Identity
@@ -182,35 +183,6 @@ struct Lifecycle
     bool releaseObserved = false;
 };
 
-constexpr void ObserveSetOptions(Lifecycle& state, bool enabled,
-    bool accepted) noexcept
-{
-    if (!accepted)
-        return;
-    state.frameGenerationOn = enabled;
-    if (enabled)
-    {
-        state.offAccepted = false;
-        state.releaseObserved = false;
-    }
-    else
-    {
-        state.offAccepted = true;
-    }
-}
-
-constexpr bool ObserveRelease(Lifecycle& state, bool dlssgFeature,
-    bool accepted) noexcept
-{
-    if (!dlssgFeature || !accepted || !state.offAccepted)
-        return false;
-    state.frameGenerationOn = false;
-    state.pipelineCreated = false;
-    state.offAccepted = false;
-    state.releaseObserved = true;
-    return true;
-}
-
 constexpr bool CanActivateRoute(Identity active, Identity candidate,
     const Lifecycle& lifecycle) noexcept
 {
@@ -279,6 +251,7 @@ struct Readiness
     bool evaluateCovered = false;
     bool adapterVerified = false;
     bool midpointReadyAtCreate = false;
+    bool awaitingOptionsRequest = false;
 };
 
 constexpr Failure EvaluateReadiness(const Readiness& state) noexcept
@@ -293,6 +266,8 @@ constexpr Failure EvaluateReadiness(const Readiness& state) noexcept
         return Failure::eSetterNotCovered;
     if (!state.stateEntryCovered)
         return Failure::eStateNotCovered;
+    if (state.awaitingOptionsRequest)
+        return Failure::eAwaitingOptionsRequest;
     if (!state.providerSelected)
         return Failure::eProviderNotSelected;
     if (state.providerChanged)
@@ -327,6 +302,7 @@ constexpr const char* FailureName(Failure failure) noexcept
     case Failure::eAdapterNotVerified: return "adapter not verified";
     case Failure::eMidpointNotReady: return "midpoint not ready at first Create";
     case Failure::eWrapperChangedAfterCreate: return "wrapper changed before release";
+    case Failure::eAwaitingOptionsRequest: return "awaiting first game FG options request";
     default: return "unknown";
     }
 }

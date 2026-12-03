@@ -1,5 +1,6 @@
 #include "menu.h"
 #include "config.h"
+#include "dlss_nr.h"
 #include "xess_queue_sync.h"
 #include "swapchain_lock.h"
 #include "menu_startup.h"
@@ -153,20 +154,44 @@ static bool RenderOverlay(VkQueue queue,const VkPresentInfoKHR* original,VkPrese
     RuntimeErrors::ReportError(RuntimeErrors::Code::MenuRender,"Presentation queue changed; retiring the old overlay before rebuilding on the current queue");
     MenuRendererAvailable(false);disabled=true;recoveryPending=true;retryAfter=GetTickCount64();return false;
   }
-  if(!MenuHasDrawing())return false;
-  uint32_t index=original->pImageIndices[0];if(index>=frames.size()){RuntimeErrors::ReportError(RuntimeErrors::Code::MenuRender,"Presented image index is outside captured swapchain images",(int)index);return false;}auto& f=frames[index];
+  const bool needOverlay=MenuHasDrawing();
+  uint32_t index=original->pImageIndices[0];
+  const bool needNrFallback=(index<capturedImages.size()) && DlssNrFinishedNeedsPresentFallback(capturedImages[index]);
+  if(!needOverlay && !needNrFallback)return false;
+  if(index>=frames.size()){RuntimeErrors::ReportError(RuntimeErrors::Code::MenuRender,"Presented image index is outside captured swapchain images",(int)index);return false;}auto& f=frames[index];
   // UI is optional: skip a busy image instead of stalling the game's present thread.
-  auto fenceStatus=vk.GetFenceStatus(device,f.fence);if(fenceStatus==VK_NOT_READY)return false;if(!Check(fenceStatus,"frame fence status"))return false;
-  backendResult=VK_SUCCESS;ImGui_ImplVulkan_NewFrame();if(backendResult!=VK_SUCCESS)return false;MenuBuildUI();auto* draw=ImGui::GetDrawData();if(!draw || !draw->TotalVtxCount)return false;
+  auto fenceStatus=vk.GetFenceStatus(device,f.fence);
+  if(fenceStatus==VK_NOT_READY && (IsNativeAnr(Cfg().provider) || needNrFallback)){
+    vk.WaitForFences(device,1,&f.fence,VK_TRUE,100000000ull);
+    fenceStatus=vk.GetFenceStatus(device,f.fence);
+  }
+  if(fenceStatus==VK_NOT_READY)return false;if(!Check(fenceStatus,"frame fence status"))return false;
+  ImDrawData* draw=nullptr;
+  if(needOverlay){
+    backendResult=VK_SUCCESS;ImGui_ImplVulkan_NewFrame();if(backendResult!=VK_SUCCESS)return false;MenuBuildUI();draw=ImGui::GetDrawData();
+  }
+  const bool drawOverlay=needOverlay && draw && draw->TotalVtxCount>0;
+  if(!drawOverlay && !needNrFallback)return false;
   if(!Check(vk.ResetCommandBuffer(f.cmd,0),"reset command"))return false;
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   if(!Check(vk.BeginCommandBuffer(f.cmd,&begin),"begin command"))return false;
-  VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};rp.renderPass=renderPass;rp.framebuffer=f.framebuffer;rp.renderArea={{0,0},extent};vk.CmdBeginRenderPass(f.cmd,&rp,VK_SUBPASS_CONTENTS_INLINE);ImGui_ImplVulkan_RenderDrawData(draw,f.cmd,VK_NULL_HANDLE,index);vk.CmdEndRenderPass(f.cmd);
-  if(!Check(vk.EndCommandBuffer(f.cmd),"end command") || backendResult!=VK_SUCCESS || !Check(vk.ResetFences(device,1,&f.fence),"reset fence"))return false;
-  std::array<VkPipelineStageFlags,64> stages;std::fill_n(stages.begin(),original->waitSemaphoreCount,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+  bool appliedNr=false;
+  if(needNrFallback){
+    const VkImageLayout presentLayout=IsDX12Bridge(Cfg().provider)?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    appliedNr=DlssNrApplyFinishedPicture(f.cmd,capturedImages[index],VK_NULL_HANDLE,format,presentLayout,extent.width,extent.height);
+  }
+  if(drawOverlay){
+    VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};rp.renderPass=renderPass;rp.framebuffer=f.framebuffer;rp.renderArea={{0,0},extent};vk.CmdBeginRenderPass(f.cmd,&rp,VK_SUBPASS_CONTENTS_INLINE);ImGui_ImplVulkan_RenderDrawData(draw,f.cmd,VK_NULL_HANDLE,index);vk.CmdEndRenderPass(f.cmd);
+  }
+  if(!Check(vk.EndCommandBuffer(f.cmd),"end command") || backendResult!=VK_SUCCESS)return false;
+  if(!appliedNr && !drawOverlay)return false;
+  if(!Check(vk.ResetFences(device,1,&f.fence),"reset fence"))return false;
+  std::array<VkPipelineStageFlags,64> stages;
+  std::fill_n(stages.begin(),original->waitSemaphoreCount,appliedNr?VK_PIPELINE_STAGE_ALL_COMMANDS_BIT:VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.waitSemaphoreCount=original->waitSemaphoreCount;submit.pWaitSemaphores=original->pWaitSemaphores;submit.pWaitDstStageMask=stages.data();submit.commandBufferCount=1;submit.pCommandBuffers=&f.cmd;submit.signalSemaphoreCount=1;submit.pSignalSemaphores=&f.ready;
   modified=*original;modified.waitSemaphoreCount=1;modified.pWaitSemaphores=&f.ready;
   if(!Check(vk.QueueSubmit(queue,1,&submit,f.fence),"overlay submit")){disabled=true;MenuRendererAvailable(false);return false;}
+  if(appliedNr)DlssNrFinishedOnSubmit(1,&f.cmd);
   submitted=true;
   // QueueSubmit consumed the host wait semaphores. The caller MUST present
   // with this replacement wait even if any later optional UI work fails.

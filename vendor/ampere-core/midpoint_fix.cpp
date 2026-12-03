@@ -1,6 +1,9 @@
 #include "midpoint_fix.h"
-#include "cuda_adapter.h"
+#include "provider_image.h"
+#include "vulkan_physical_device.h"
+#include "sha256_util.h"
 #include "dlssg_provider_policy.h"
+
 #include <bcrypt.h>
 #include <d3d12.h>
 
@@ -19,7 +22,18 @@ namespace midpoint_fix
 {
 namespace
 {
+using provider_image::SameName;
+using provider_image::SafeCopy;
+using provider_image::SafeRead;
+using provider_image::ReadU16;
+using provider_image::ReadU32;
+using provider_image::ReadU64;
+using provider_image::ImageSize;
+using provider_image::FindUniqueBytes;
+using provider_image::PackLuid;
 constexpr size_t kKernelCount = 25;
+// DLSS-G 310.9.16 registers BlendCandidatesFGLite (Preset C) at slot 1: 26 named kernels.
+constexpr size_t kMaximumKernelCount = 26;
 constexpr size_t kDescriptorBytes = 48;
 constexpr size_t kNameBytes = 96;
 constexpr uint64_t kMaximumFatbinBytes = 64ull * 1024ull * 1024ull;
@@ -64,8 +78,11 @@ struct TemporalProviderProfile
     uint64_t sm89PayloadBytes = 0;
     uint32_t sm89CompressedBytes = 0;
     uint64_t sm89RawBytes = 0;
+    // Named registration table: its length, its names (null selects k3109KernelNames) and the
+    // OutputPull slot used by the OutputPull mask.
     size_t kernelCount = kKernelCount;
     const char* const* kernelNames = nullptr;
+    size_t outputPullSlot = 14;
 };
 
 constexpr TemporalProviderProfile kEarlyTemporalProfile{
@@ -169,21 +186,72 @@ constexpr std::array<const char*, kKernelCount> k3109KernelNames{{
     "ZeroBuffer",
 }};
 
-// 310.9.16 adds FG Lite at descriptor slot 1; the temporal payload is unchanged.
-constexpr auto k310916KernelNames = [] {
-    std::array<const char*, 26> names{};
-    names[0] = k3109KernelNames[0];
-    names[1] = "BlendCandidatesFGLite";
-    for (size_t i = 1; i < kKernelCount; ++i) names[i + 1] = k3109KernelNames[i];
-    return names;
-}();
-constexpr auto k310916TemporalProfile = [] {
-    auto p = k3109TemporalProfile;
-    p.temporalSlot = 10;
-    p.kernelCount = 26;
-    p.kernelNames = k310916KernelNames.data();
-    return p;
-}();
+// 310.9.16: the 310.9 table with BlendCandidatesFGLite inserted at slot 1. Every later kernel moves by one;
+// the midpoint kernel (now slot 10) and OutputPull (now slot 15) keep their exact 310.9 payloads.
+constexpr std::array<const char*, kMaximumKernelCount> k310916KernelNames{{
+    "BlendCandidatesFused",
+    "BlendCandidatesFGLite",
+    "Copy4Channel",
+    "DL1Net_Input",
+    "DL1Net_Output",
+    "DetectMenus",
+    "DetectMenusHudless",
+    "Distortion",
+    "DownsampleDistortion",
+    "DownsampleRGBAndEstimateUIFused",
+    "EstimateIntermMvecsScatter",
+    "EstimatePrev2CurrScatter",
+    "InitMvecQualityMask",
+    "InputMvecProcessing",
+    "MenuDetectionOutput",
+    "OutputPull",
+    "OutputPullMiddle",
+    "OutputPush",
+    "OutputPushFine",
+    "Prev2CurrUnpackPull",
+    "Prev2CurrPullMiddle",
+    "Prev2CurrPush",
+    "Prev2CurrPushFine",
+    "Scatter3d",
+    "WarpBlendingWeights",
+    "ZeroBuffer",
+}};
+
+constexpr TemporalProviderProfile k310916TemporalProfile{
+    10,
+    true,
+    98704,
+    "FBA7599CC9CDC1EED947AD5ADB94436052E8C17AD7FD268C2590AB36A0C731E9",
+    "D1EB7A60C57915238AA228511DA16386F95AAAA5A0D1C1B7903F1DA8FB9519B4",
+    "579ACF3317ED39B45AC0ABBC70F4DC812A53AE0F8B11E528B7B5542681E8BEF4",
+    nullptr,
+    nullptr,
+    k3109TemporalInput,
+    "%f136",
+    "%f134",
+    28144,
+    28040,
+    28040,
+    90732,
+    30408,
+    30402,
+    99626,
+    kMaximumKernelCount,
+    k310916KernelNames.data(),
+    15,
+};
+
+
+static_assert([] {
+    if (!SameName(k310916KernelNames[0], k3109KernelNames[0])
+        || !SameName(k310916KernelNames[1], "BlendCandidatesFGLite")) return false;
+    for (size_t slot = 2; slot < kMaximumKernelCount; ++slot)
+        if (!SameName(k310916KernelNames[slot], k3109KernelNames[slot - 1])) return false;
+    return SameName(k310916KernelNames[k310916TemporalProfile.temporalSlot], "EstimateIntermMvecsScatter")
+        && SameName(k310916KernelNames[k310916TemporalProfile.outputPullSlot], "OutputPull")
+        && SameName(k3109KernelNames[k3109TemporalProfile.temporalSlot], "EstimateIntermMvecsScatter")
+        && SameName(k3109KernelNames[k3109TemporalProfile.outputPullSlot], "OutputPull");
+}(), "310.9.16 is the 310.9 table with BlendCandidatesFGLite at slot 1");
 
 constexpr const TemporalProviderProfile* ProfileForVersion(
     dlssg_provider_policy::VersionTriplet version) noexcept
@@ -200,15 +268,16 @@ constexpr const TemporalProviderProfile* ProfileForVersion(
                 && (version.build == 0 || version.build == 2
                     || version.build == 3))))
         return &kLegacySlot11TemporalProfile;
-    if (version.major == 310 && version.minor == 9 && version.build == 16)
-        return &k310916TemporalProfile;
     if (version.major == 310 && version.minor == 6 && version.build == 0)
         return &kLegacySlot10TemporalProfile;
-    // 310.9.1 retains the exact named table and temporal payload contract.
-    // Structural discovery follows the relocated table; no RVA is reused.
+    // 310.9.1 keeps the exact named table and temporal payload contract.
+    // Structural discovery follows the relocated registration table.
     if (version.major == 310 && version.minor == 9
         && (version.build == 0 || version.build == 1))
         return &k3109TemporalProfile;
+    // 310.9.16 (Preset C) keeps the exact 310.9 midpoint payload behind a 26-name table.
+    if (version.major == 310 && version.minor == 9 && version.build == 16)
+        return &k310916TemporalProfile;
     if (version.major == 310
         && ((version.minor == 7
                 && (version.build == 0 || version.build == 128
@@ -218,20 +287,21 @@ constexpr const TemporalProviderProfile* ProfileForVersion(
     return nullptr;
 }
 
-constexpr bool SupportedVersionsHaveProfiles() noexcept
-{
+static_assert([] {
     for (const auto version : dlssg_provider_policy::kSupportedVersions)
         if (!ProfileForVersion(version)) return false;
-    return ProfileForVersion({310, 9, 2}) == nullptr
-        && ProfileForVersion({311, 9, 1}) == nullptr;
-}
+    return ProfileForVersion({0, 0, 0}) == nullptr
+        && ProfileForVersion({310, 9, 2}) == nullptr;
+}(), "Every eligible DLSS-G version needs an explicit Ada temporal profile");
 
-static_assert(SupportedVersionsHaveProfiles());
 static_assert(kEarlyTemporalProfile.temporalSlot == 12);
 static_assert(kLegacySlot11TemporalProfile.temporalSlot == 11);
 static_assert(kLegacySlot10TemporalProfile.temporalSlot == 10);
 static_assert(kLegacySlot9TemporalProfile.temporalSlot == 9);
 static_assert(k3109TemporalProfile.temporalSlot == 9);
+static_assert(k310916TemporalProfile.temporalSlot == 10
+    && k310916TemporalProfile.kernelCount == kMaximumKernelCount
+    && k310916TemporalProfile.outputPullSlot == 15);
 static_assert(kEarlyTemporalProfile.sourceFatbinBytes <= kOutputCapacity);
 static_assert(264968 <= kOutputCapacity);
 
@@ -260,9 +330,8 @@ struct PublishResult
 
 std::atomic<LogCallback> gLogCallback{nullptr};
 std::atomic<bool> gAdapterVerified{false};
-std::atomic<bool> gAmpereTarget{false};
-std::atomic<bool> gTuringTarget{false};
 std::atomic<bool> gReady{false};
+std::atomic<bool> gOutputPullMaskUnsafe{false};
 std::atomic<uint32_t> gFailure{
     static_cast<uint32_t>(Failure::eAdapterUnavailable)};
 std::atomic<uint64_t> gAdapterLuid{0};
@@ -273,8 +342,6 @@ uint64_t gPublishedAdapterLuid = 0;
 uintptr_t gDescriptorEntry = 0;
 uintptr_t gReplacementDescriptor = 0;
 void* gAllocation = nullptr;
-uintptr_t gOriginalDescriptor = 0;
-const TemporalProviderProfile* gProfile = nullptr;
 
 void Log(const wchar_t* format, ...) noexcept
 {
@@ -289,99 +356,17 @@ void Log(const wchar_t* format, ...) noexcept
     callback(message);
 }
 
-bool SafeCopy(void* destination, const void* source, size_t bytes) noexcept
-{
-    if (!destination || !source || bytes == 0)
-        return false;
-    __try
-    {
-        std::memcpy(destination, source, bytes);
-        return true;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        return false;
-    }
-}
 
-template <typename T>
-bool SafeRead(uintptr_t address, T& value) noexcept
-{
-    return SafeCopy(&value, reinterpret_cast<const void*>(address),
-        sizeof(value));
-}
 
-uint16_t ReadU16(const uint8_t* bytes) noexcept
-{
-    uint16_t value = 0;
-    std::memcpy(&value, bytes, sizeof(value));
-    return value;
-}
 
-uint32_t ReadU32(const uint8_t* bytes) noexcept
-{
-    uint32_t value = 0;
-    std::memcpy(&value, bytes, sizeof(value));
-    return value;
-}
 
-uint64_t ReadU64(const uint8_t* bytes) noexcept
-{
-    uint64_t value = 0;
-    std::memcpy(&value, bytes, sizeof(value));
-    return value;
-}
 
 bool Sha256Equals(const uint8_t* bytes, size_t count,
     const char* expected) noexcept
 {
-    if (!bytes || count == 0 || count > ULONG_MAX || !expected
-        || std::strlen(expected) != 64)
-        return false;
-
-    BCRYPT_ALG_HANDLE algorithm = nullptr;
-    std::array<uint8_t, 32> digest{};
-    NTSTATUS status = BCryptOpenAlgorithmProvider(&algorithm,
-        BCRYPT_SHA256_ALGORITHM, nullptr, 0);
-    if (status >= 0)
-    {
-        status = BCryptHash(algorithm, nullptr, 0,
-            const_cast<PUCHAR>(bytes), static_cast<ULONG>(count),
-            digest.data(), static_cast<ULONG>(digest.size()));
-    }
-    if (algorithm)
-        BCryptCloseAlgorithmProvider(algorithm, 0);
-    if (status < 0)
-        return false;
-
-    static constexpr char kDigits[] = "0123456789ABCDEF";
-    for (size_t index = 0; index < digest.size(); ++index)
-    {
-        if (expected[index * 2] != kDigits[digest[index] >> 4]
-            || expected[index * 2 + 1] != kDigits[digest[index] & 0x0F])
-            return false;
-    }
-    return true;
+    return sha256_util::EqualsUpperHex(bytes, count, expected, ULONG_MAX);
 }
 
-bool ImageSize(HMODULE module, uint32_t& imageSize) noexcept
-{
-    imageSize = 0;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(module);
-    IMAGE_DOS_HEADER dos{};
-    if (!base || !SafeRead(base, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE
-        || dos.e_lfanew <= 0
-        || static_cast<uintptr_t>(dos.e_lfanew) > UINTPTR_MAX - base)
-        return false;
-    IMAGE_NT_HEADERS64 nt{};
-    if (!SafeRead(base + static_cast<uintptr_t>(dos.e_lfanew), nt)
-        || nt.Signature != IMAGE_NT_SIGNATURE
-        || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC
-        || nt.OptionalHeader.SizeOfImage < sizeof(nt))
-        return false;
-    imageSize = nt.OptionalHeader.SizeOfImage;
-    return true;
-}
 
 bool IsReadOnlyImageAddress(HMODULE module, uintptr_t address) noexcept
 {
@@ -399,7 +384,9 @@ bool IsReadOnlyImageAddress(HMODULE module, uintptr_t address) noexcept
 bool KernelIdentityMatches(const TemporalProviderProfile& profile, size_t slot,
     const char* descriptorName, const char* entryName) noexcept
 {
-    if (!descriptorName || !entryName || slot >= profile.kernelCount)
+    if (!descriptorName || !entryName || slot >= profile.kernelCount
+        || profile.kernelCount > kMaximumKernelCount
+        || (!profile.kernelNames && profile.kernelCount != kKernelCount))
         return false;
     if (!profile.namedKernelDescriptors)
     {
@@ -615,22 +602,6 @@ bool DecompressNvidiaLz(const uint8_t* input, size_t inputSize,
     return inputOffset == inputSize && outputOffset == outputSize;
 }
 
-size_t FindUniqueBytes(const uint8_t* bytes, size_t count,
-    const char* marker, size_t markerBytes) noexcept
-{
-    if (!bytes || !marker || markerBytes == 0 || markerBytes > count)
-        return SIZE_MAX;
-    size_t match = SIZE_MAX;
-    for (size_t offset = 0; offset + markerBytes <= count; ++offset)
-    {
-        if (std::memcmp(bytes + offset, marker, markerBytes) != 0)
-            continue;
-        if (match != SIZE_MAX)
-            return SIZE_MAX;
-        match = offset;
-    }
-    return match;
-}
 
 bool BuildTemporalFatbin(uint8_t* fatbin, uint8_t* scratch,
     const TemporalProviderProfile& profile, uint32_t& outputBytes,
@@ -889,44 +860,10 @@ PublishResult PublishPointer(uintptr_t address, uintptr_t expected,
     return {false, true};
 }
 
-uint64_t PackLuid(const LUID& luid) noexcept
-{
-    return static_cast<uint64_t>(luid.LowPart)
-        | (static_cast<uint64_t>(static_cast<uint32_t>(luid.HighPart)) << 32);
-}
 
 bool VerifyAdaAdapter(const LUID& activeLuid, int& major,
     int& minor) noexcept;
 void SetFailure(Failure failure) noexcept;
-
-// Only the prefix consumed by vkGetPhysicalDeviceProperties2 is represented
-// here. Keeping the Vulkan loader dynamic avoids adding a Vulkan SDK/runtime
-// import to the universal core, while the fixed Vulkan ABI offsets are checked
-// below. The opaque properties storage is larger than VkPhysicalDeviceProperties.
-struct VulkanPhysicalDeviceIdProperties
-{
-    uint32_t sType = 1000071004u;
-    uint32_t padding = 0;
-    void* pNext = nullptr;
-    std::array<uint8_t, 16> deviceUuid{};
-    std::array<uint8_t, 16> driverUuid{};
-    std::array<uint8_t, 8> deviceLuid{};
-    uint32_t deviceNodeMask = 0;
-    uint32_t deviceLuidValid = 0;
-};
-
-struct VulkanPhysicalDeviceProperties2
-{
-    uint32_t sType = 1000059001u;
-    uint32_t padding = 0;
-    void* pNext = nullptr;
-    alignas(8) std::array<uint8_t, 1024> properties{};
-};
-
-static_assert(offsetof(VulkanPhysicalDeviceIdProperties, pNext) == 8);
-static_assert(offsetof(VulkanPhysicalDeviceIdProperties, deviceLuid) == 48);
-static_assert(offsetof(VulkanPhysicalDeviceProperties2, pNext) == 8);
-static_assert(offsetof(VulkanPhysicalDeviceProperties2, properties) == 16);
 
 void RejectAdapterUnavailable() noexcept
 {
@@ -969,41 +906,55 @@ bool ObserveAdapterLuid(const LUID& luid, const wchar_t* api) noexcept
 
 bool VerifyAdaAdapter(const LUID& activeLuid, int& major, int& minor) noexcept
 {
-    uint32_t devices = 0;
-    uint32_t matches = 0;
-    bool turingRtx = false;
-    const bool complete = cuda_adapter::QueryDevices(PackLuid(activeLuid),
-        devices, matches, major, minor, &turingRtx);
-    return complete && matches == 1
-        && ((major == 8 && minor == 9)
-            || (major == 8 && minor == 6 && gAmpereTarget.load(std::memory_order_acquire))
-            || (major == 7 && minor == 5 && turingRtx && gTuringTarget.load(std::memory_order_acquire)));
-}
+    using CuInit = int (WINAPI*)(unsigned int);
+    using CuDeviceGetCount = int (WINAPI*)(int*);
+    using CuDeviceGet = int (WINAPI*)(int*, int);
+    using CuDeviceComputeCapability = int (WINAPI*)(int*, int*, int);
+    using CuDeviceGetLuid = int (WINAPI*)(char*, unsigned int*, int);
 
-// The rebuilt fatbin is byte-identical to the Ada output (that is what outputFatbinSha256 proves);
-// on Ampere its sm_89 PTX entry then becomes sm_86 the same way ampere_bundle retargets the
-// provider's own containers: the one target digit and the entry's architecture field.
-bool RetargetOutputToAmpere(uint8_t* fatbin, uint32_t outputBytes,
-    const TemporalProviderProfile& profile) noexcept
-{
-    constexpr size_t kOuterHeaderBytes = 16;
-    constexpr size_t kSm89HeaderBytes = 104;
-    constexpr char kDirective[] = ".target sm_89";
-    const size_t entry = kOuterHeaderBytes + profile.sm120EntryBytes;
-    if (entry + kSm89HeaderBytes > outputBytes || ReadU32(fatbin + entry + 28) != 89)
+    HMODULE cuda = LoadLibraryExW(L"nvcuda.dll", nullptr,
+        LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!cuda)
         return false;
-    const uint64_t payload = ReadU64(fatbin + entry + 8);
-    if (payload > outputBytes - entry - kSm89HeaderBytes)
-        return false;
-    uint8_t* text = fatbin + entry + kSm89HeaderBytes;
-    const size_t directive = FindUniqueBytes(text, static_cast<size_t>(payload),
-        kDirective, sizeof(kDirective) - 1);
-    if (directive == SIZE_MAX)
-        return false;
-    text[directive + sizeof(kDirective) - 2] = '6';
-    const uint32_t ampere = 86;
-    std::memcpy(fatbin + entry + 28, &ampere, sizeof(ampere));
-    return true;
+    auto* initialize = reinterpret_cast<CuInit>(GetProcAddress(cuda, "cuInit"));
+    auto* getCount = reinterpret_cast<CuDeviceGetCount>(
+        GetProcAddress(cuda, "cuDeviceGetCount"));
+    auto* getDevice = reinterpret_cast<CuDeviceGet>(
+        GetProcAddress(cuda, "cuDeviceGet"));
+    auto* getCapability = reinterpret_cast<CuDeviceComputeCapability>(
+        GetProcAddress(cuda, "cuDeviceComputeCapability"));
+    auto* getLuid = reinterpret_cast<CuDeviceGetLuid>(
+        GetProcAddress(cuda, "cuDeviceGetLuid"));
+    int count = 0;
+    bool complete = initialize && getCount && getDevice && getCapability
+        && getLuid && initialize(0) == 0 && getCount(&count) == 0 && count > 0;
+    uint32_t matches = 0;
+    for (int ordinal = 0; complete && ordinal < count; ++ordinal)
+    {
+        int device = 0;
+        int candidateMajor = 0;
+        int candidateMinor = 0;
+        std::array<char, sizeof(LUID)> rawLuid{};
+        unsigned int nodeMask = 0;
+        if (getDevice(&device, ordinal) != 0
+            || getCapability(&candidateMajor, &candidateMinor, device) != 0
+            || getLuid(rawLuid.data(), &nodeMask, device) != 0)
+        {
+            complete = false;
+            break;
+        }
+        LUID candidateLuid{};
+        std::memcpy(&candidateLuid, rawLuid.data(), sizeof(candidateLuid));
+        if (candidateLuid.LowPart == activeLuid.LowPart
+            && candidateLuid.HighPart == activeLuid.HighPart)
+        {
+            ++matches;
+            major = candidateMajor;
+            minor = candidateMinor;
+        }
+    }
+    FreeLibrary(cuda);
+    return complete && matches == 1 && major == 8 && minor == 9;
 }
 
 void SetFailure(Failure failure) noexcept
@@ -1038,62 +989,33 @@ bool ObserveD3D12Device(void* device) noexcept
 
 bool ObserveVulkanPhysicalDevice(void* physicalDevice) noexcept
 {
-    if (!physicalDevice)
-    {
-        RejectAdapterUnavailable();
-        return false;
-    }
-    using GetPhysicalDeviceProperties2 = void (WINAPI*)(
-        void*, VulkanPhysicalDeviceProperties2*);
-    HMODULE vulkan = LoadLibraryExW(L"vulkan-1.dll", nullptr,
-        LOAD_LIBRARY_SEARCH_SYSTEM32);
-    auto* getProperties = vulkan
-        ? reinterpret_cast<GetPhysicalDeviceProperties2>(
-            GetProcAddress(vulkan, "vkGetPhysicalDeviceProperties2"))
-        : nullptr;
-    if (!getProperties && vulkan)
-    {
-        getProperties = reinterpret_cast<GetPhysicalDeviceProperties2>(
-            GetProcAddress(vulkan, "vkGetPhysicalDeviceProperties2KHR"));
-    }
-    if (!getProperties)
-    {
-        if (vulkan)
-            FreeLibrary(vulkan);
-        RejectAdapterUnavailable();
-        return false;
-    }
-
-    VulkanPhysicalDeviceIdProperties identity{};
-    VulkanPhysicalDeviceProperties2 properties{};
-    properties.pNext = &identity;
-    bool queried = false;
-    __try
-    {
-        getProperties(physicalDevice, &properties);
-        queried = identity.deviceLuidValid != 0;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        queried = false;
-    }
-    FreeLibrary(vulkan);
-    if (!queried)
-    {
-        RejectAdapterUnavailable();
-        return false;
-    }
-
+    // A reported zero LUID still goes to the adapter verification.
     LUID luid{};
-    std::memcpy(&luid, identity.deviceLuid.data(), sizeof(luid));
+    if (!vulkan_physical_device::QueryReportedLuid(physicalDevice, luid))
+    {
+        RejectAdapterUnavailable();
+        return false;
+    }
     return ObserveAdapterLuid(luid, L"Vulkan");
 }
 
 bool PatchProvider(HMODULE module, const wchar_t* suppliedPath) noexcept
 {
+    if (gOutputPullMaskUnsafe.load(std::memory_order_acquire))
+    {
+        gReady.store(false, std::memory_order_release);
+        SetFailure(Failure::ePublication);
+        return false;
+    }
     if (!module || !gAdapterVerified.load(std::memory_order_acquire))
         return false;
     std::lock_guard lock(gMutex);
+    if (gOutputPullMaskUnsafe.load(std::memory_order_acquire))
+    {
+        gReady.store(false, std::memory_order_release);
+        SetFailure(Failure::ePublication);
+        return false;
+    }
     const uint64_t adapterLuid = gAdapterLuid.load(std::memory_order_acquire);
     if (!gAdapterVerified.load(std::memory_order_acquire) || !adapterLuid)
         return false;
@@ -1143,6 +1065,7 @@ bool PatchProvider(HMODULE module, const wchar_t* suppliedPath) noexcept
         ProfileForVersion(providerVersion);
     if (!profile)
         return fail(Failure::eProviderVersion);
+    const char* const outputSha256 = profile->outputFatbinSha256;
     uint32_t imageSize = 0;
     if (!ImageSize(module, imageSize))
         return fail(Failure::eProviderLayout);
@@ -1205,14 +1128,7 @@ bool PatchProvider(HMODULE module, const wchar_t* suppliedPath) noexcept
         return fail(transformFailure);
     }
     if (!Sha256Equals(clonedFatbin, outputBytes,
-            profile->outputFatbinSha256))
-    {
-        VirtualFree(allocation, 0, MEM_RELEASE);
-        return fail(Failure::eOutputIdentity);
-    }
-    const bool turing = gTuringTarget.load(std::memory_order_acquire);
-    const bool ampere = gAmpereTarget.load(std::memory_order_acquire);
-    if (!turing && ampere && !RetargetOutputToAmpere(clonedFatbin, outputBytes, *profile))
+            outputSha256))
     {
         VirtualFree(allocation, 0, MEM_RELEASE);
         return fail(Failure::eOutputIdentity);
@@ -1263,64 +1179,20 @@ bool PatchProvider(HMODULE module, const wchar_t* suppliedPath) noexcept
     gDescriptorEntry = descriptorEntry;
     gReplacementDescriptor = clonedDescriptorAddress;
     gAllocation = allocation;
-    gOriginalDescriptor = originalDescriptor;
-    gProfile = profile;
     gReady.store(true, std::memory_order_release);
     SetFailure(Failure::eNone);
-    Log(L"D157 midpoint fix published at provider RVA 0x%zX (%s): %s",
-        static_cast<size_t>(descriptorEntry - base), turing ? L"sm_75" : ampere ? L"sm_86" : L"sm_89", path);
+    Log(L"D157 midpoint fix published at provider RVA 0x%zX: %s",
+        static_cast<size_t>(descriptorEntry - base), path);
     return true;
 }
 
-void SetAmpereTarget(bool enabled) noexcept
-{
-    gAmpereTarget.store(enabled, std::memory_order_release);
-}
+#include "output_pull_mask.inl"
 
-void SetTuringTarget(bool enabled) noexcept
-{
-    gTuringTarget.store(enabled, std::memory_order_release);
-}
+uint64_t AdapterLuid() noexcept { return gAdapterLuid.load(std::memory_order_acquire); }
 
 bool AdapterVerified() noexcept
 {
     return gAdapterVerified.load(std::memory_order_acquire);
-}
-
-bool TuringDescriptors(HMODULE module, size_t imageSize, uintptr_t& table,
-    uintptr_t& clone) noexcept
-{
-    std::lock_guard lock(gMutex);
-    table = clone = 0;
-    if (gProvider != module || !gProfile || !gAllocation || !gReady.load()
-        || !gTuringTarget.load() || gProfile->kernelCount != kKernelCount) return false;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(module);
-    if (imageSize > UINTPTR_MAX - base) return false;
-    const uintptr_t candidate = gDescriptorEntry - gProfile->temporalSlot * sizeof(uintptr_t);
-    if (candidate < base || imageSize < kKernelCount * sizeof(uintptr_t)
-        || candidate - base > imageSize - kKernelCount * sizeof(uintptr_t)) return false;
-    for (size_t i = 0; i < kKernelCount; ++i)
-    {
-        uintptr_t descriptor = 0;
-        if (!SafeRead(candidate + i * sizeof(uintptr_t), descriptor)) return false;
-        if (i == gProfile->temporalSlot)
-        {
-            if (descriptor != gReplacementDescriptor) return false;
-            descriptor = gOriginalDescriptor;
-        }
-        if (!DescriptorMatches(base, base + imageSize, descriptor, i, *gProfile)) return false;
-    }
-    uintptr_t fatbin = 0;
-    uint32_t bytes = 0;
-    if (!SafeRead(gReplacementDescriptor + 8, fatbin)
-        || !SafeRead(gReplacementDescriptor + 16, bytes)
-        || fatbin != reinterpret_cast<uintptr_t>(gAllocation) + kDescriptorBytes
-        || !bytes || bytes > kOutputCapacity
-        || !Sha256Equals(reinterpret_cast<const uint8_t*>(fatbin), bytes,
-            gProfile->outputFatbinSha256)) return false;
-    table = candidate;
-    clone = gReplacementDescriptor;
-    return true;
 }
 
 bool Ready() noexcept

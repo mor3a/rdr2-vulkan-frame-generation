@@ -1,0 +1,17 @@
+Added Before / After instant compare mode for DLSS 5 ('-' hotkey and menu button).
+
+Added Direct Finished output (Experimental) for DLSS 5 Finished Picture mode.
+
+Added VRR compatibility mode (FreeSync / Adaptive-Sync / HDMI VRR) with automatic VRR Active detection in the menu header.
+
+Added Menu scale 200%/250%, independent FPS counter scale, and live FPS readout in the menu title bar.
+
+Added Use DX12 Bridge for DLSS-G option in the menu and Restart FG / Apply changes support for ANR FG and FSR FG.
+
+Improved Native DLSS-G smoothness and 3x/4x frame pacing with GPU present pacing and triple-buffered swapchain headroom.
+
+Improved menu layout with a dedicated DLSS 5 section, collapsible Display panel, and cleaner Advanced FG options.
+
+Fixed DLSS-G dropping back to 2x after display or graphics changes and pausing in dark caves or cutscene transitions.
+
+Fixed tearing-like artifacts, async snapshot sync issues, false startup errors, and some general stability and DLSS 5 rendering problems.

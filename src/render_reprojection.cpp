@@ -162,6 +162,42 @@ void CommitRenderReprojection(uint32_t token,bool presented){
  else {renderPose.valid=false;previousProjectionY=0;}
  pendingToken=0;
 }
+// DLSS-G compares each motion vector with the one clipToPrevClip predicts from depth and
+// flags mismatches as moving objects. Present never waits here: readbacks that finished
+// are fitted, and the newest result stands in for a frame whose readback is still running.
+bool ApplyLatestCameraMotion(uint32_t token,sl::Constants& c){
+ std::lock_guard<std::mutex> lock(mutex);
+ static double latest[4][4]{};static uint32_t latestToken=0;static unsigned applied=0,stale=0,rejected=0;
+ if(!initialized)return false;
+ for(;;){
+  Slot* next=nullptr;
+  for(auto& s:slots)if(s.token && s.token<=token && s.submitted && (!next || s.token<next->token))next=&s;
+  if(!next || vk.GetFenceStatus(gDevice,next->fence)!=VK_SUCCESS)break;
+  auto& s=*next;
+  if(!s.cancelled){
+   const auto& k=s.constants;
+   const auto* depths=static_cast<const float*>(s.mapped);const auto* vectors=reinterpret_cast<const uint16_t*>(depths+Count);std::vector<motion::Sample> samples;samples.reserve(Count);
+   for(unsigned y=0;y<GridY;++y)for(unsigned x=0;x<GridX;++x){unsigned i=y*GridX+x;double d=depths[i],mx=Half(vectors[2*i]),my=Half(vectors[2*i+1]);
+    if(!std::isfinite(d)||!std::isfinite(mx)||!std::isfinite(my)||d<0. || d>1. ||std::abs(mx*k.mvecScale.x)>4.||std::abs(my*k.mvecScale.y)>4.)continue;
+    double px=int((x+.5)*s.w/GridX)+.5,py=int((y+.5)*s.h/GridY)+.5;
+    if(px/s.w>.32 && px/s.w<.68 && py/s.h>.38)continue; // Experimental foreground exclusion, not a character stencil.
+    samples.push_back({px/s.w*2.-1.,1.-py/s.h*2.,d,mx*k.mvecScale.x*2.,-my*k.mvecScale.y*2.});
+   }
+   const double a=k.cameraViewToClip[2].z/k.cameraViewToClip[2].w;
+   auto fit=motion::Reconstruct(samples,s.w,s.h,k.cameraViewToClip[0].x,k.cameraViewToClip[1].y,a,k.reset==sl::Boolean::eTrue?0.:previousProjectionY);
+   if(fit.valid){memcpy(latest,fit.matrix,sizeof(latest));latestToken=s.token;previousProjectionY=fit.projectionY;}else ++rejected;
+  }
+  vk.ResetFences(gDevice,1,&s.fence);s.token=0;s.submitted=false;s.commands.clear();
+ }
+ const int mode=CameraMatrixMode();bool used=false;
+ if(mode && c.reset!=sl::Boolean::eTrue && latestToken && token>=latestToken && token-latestToken<=2){
+  sl::float4x4 forward{},inverse{};for(unsigned row=0;row<4;++row)forward.setRow(row,{float(latest[row][0]),float(latest[row][1]),float(latest[row][2]),float(latest[row][3])});
+  if(Inverse(latest,inverse)){c.clipToPrevClip=mode==2?inverse:forward;c.prevClipToClip=mode==2?forward:inverse;used=true;}
+ }
+ if(used)++applied;else ++stale;
+ if(applied+stale>=600){Log("Camera motion: mode=%d applied=%u unavailable=%u rejected=%u age=%u frames",mode,applied,stale,rejected,token-latestToken);applied=stale=rejected=0;}
+ return used;
+}
 void CancelRenderReprojection(uint32_t token){
  std::lock_guard<std::mutex> lock(mutex);
  for(auto& slot:slots)if(slot.token==token)slot.cancelled=true;

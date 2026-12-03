@@ -53,6 +53,25 @@ int main() {
     check(std::strstr(Description(Code::HardwareScheduling),"HAGS")!=nullptr);
     check(std::strstr(s.entries[0].action,"restart Windows")!=nullptr);
     ClearError(Code::HardwareScheduling);check(SnapshotErrors().count==0);
+    ReportError(Code::OverlayLayerConflict,"RTSS hook conflict",5);
+    ReportError(Code::DeviceHookBypassed,"vkCreateDevice bypassed (RTSS)",0);
+    ReportError(Code::TensorBackendFallback,"f5low.dll missing",2);
+    ReportError(Code::DlssNrInitFailed,"CreateFeature failed",-1);
+    ReportError(Code::DlssNrRuntimeFailed,"DLSS 5 paused",0);
+    s=SnapshotErrors();
+    check(s.count==5);
+    check(std::strcmp(CodeId(Code::OverlayLayerConflict),"SYS-103")==0 && !AffectsGeneration(Code::OverlayLayerConflict));
+    check(std::strcmp(CodeId(Code::DeviceHookBypassed),"SYS-104")==0 && AffectsGeneration(Code::DeviceHookBypassed));
+    check(std::strcmp(CodeId(Code::TensorBackendFallback),"FG-207")==0 && !AffectsGeneration(Code::TensorBackendFallback));
+    check(std::strcmp(CodeId(Code::DlssNrInitFailed),"NR-101")==0 && !AffectsGeneration(Code::DlssNrInitFailed));
+    check(std::strcmp(CodeId(Code::DlssNrRuntimeFailed),"NR-102")==0 && !AffectsGeneration(Code::DlssNrRuntimeFailed));
+    check(std::strstr(Description(Code::DeviceHookBypassed),"Vulkan device")!=nullptr);
+    check(std::strstr(Action(Code::OverlayLayerConflict),"RTSS")!=nullptr);
+    check(std::strstr(Title(Code::TensorBackendFallback),"Tensor")!=nullptr);
+    check(std::strstr(Title(Code::DlssNrInitFailed),"DLSS 5")!=nullptr);
+    check(std::strstr(Title(Code::DlssNrRuntimeFailed),"DLSS 5")!=nullptr);
+    for(unsigned i=0;i<static_cast<unsigned>(Code::Count);++i) ClearError(static_cast<Code>(i));
+    check(SnapshotErrors().count==0);
     std::printf("%d runtime diagnostic checks: %d failures\n",checks,failures);
     return failures?1:0;
 }

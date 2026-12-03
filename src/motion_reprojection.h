@@ -101,8 +101,14 @@ inline bool Refine(CameraModel& c,const std::vector<Sample>& samples,double widt
 // Fit the projective mapping of this frame's depth and dense motion vectors.
 // Moving objects are outliers, not a source of the camera transform. The fit is
 // evaluated in pixels and must also describe a rigid camera rotation.
-inline Fit Reconstruct(const std::vector<Sample>& samples,double width,double height,double projectionX,double projectionY,double projectionA,double previousProjectionY=0){
+ inline Fit Reconstruct(const std::vector<Sample>& samples,double width,double height,double projectionX,double projectionY,double projectionA,double previousProjectionY=0){
  Fit result{};if(samples.size()<32 || width<=0 || height<=0)return result;
+ std::vector<double> mvMagPx;mvMagPx.reserve(samples.size());
+ for(const auto& s:samples)mvMagPx.push_back(std::hypot(s.mx*width*.5,s.my*height*.5));
+ const double medianMvPx=Median(mvMagPx);
+ // At low FPS (20-30 FPS), camera pans reach 40-100 px/frame where half-float MVs
+ // carry 2-5 px quantization/discretization error. Scale tolerance gently with motion magnitude.
+ const double tol=std::clamp(std::max(2.5,0.06*medianMvPx),2.5,6.0);
  double maxDepth=0;for(const auto& s:samples)maxDepth=std::max(maxDepth,std::abs(s.depth));
  const double depthScale=maxDepth>1e-12?1./maxDepth:1.;
  std::vector<unsigned> all(samples.size());for(unsigned i=0;i<all.size();++i)all[i]=i;
@@ -115,9 +121,9 @@ inline Fit Reconstruct(const std::vector<Sample>& samples,double width,double he
  }
  result.failure="projective solve singular";if(bestError==1e20)return result;
  for(unsigned iteration=0;iteration<5;++iteration){double h[11]{};if(!Estimate(samples,all,best,depthScale,width,height,h))break;std::copy(h,h+11,best);}
- errors.clear();unsigned inliers=0;for(const auto& s:samples){double e=Error(s,best,depthScale,width,height);errors.push_back(e);if(e<2.)++inliers;}
+ errors.clear();unsigned inliers=0;for(const auto& s:samples){double e=Error(s,best,depthScale,width,height);errors.push_back(e);if(e<tol)++inliers;}
  result.medianPixels=Median(errors);result.inliers=double(inliers)/samples.size();
- result.failure="pixel residual or inlier coverage";if(result.medianPixels>2. || result.inliers<.55)return result;
+ result.failure="pixel residual or inlier coverage";if(result.medianPixels>tol || result.inliers<.45)return result;
  double h[3][4]{{best[0],best[1],best[2]*depthScale,best[3]}, {best[4],best[5],best[6]*depthScale,best[7]}, {best[8],best[9],best[10]*depthScale,1.}};
  // Remove the depth-dependent translation to recover Kprev * R * inverse(K).
  double rot[3][3]{};for(unsigned i=0;i<3;++i){rot[i][0]=h[i][0];rot[i][1]=h[i][1];rot[i][2]=h[i][3]+projectionA*h[i][2];}
@@ -158,9 +164,9 @@ inline Fit Reconstruct(const std::vector<Sample>& samples,double width,double he
  for(unsigned i=0;i<3;++i){model.t[i]=h[i][2]/(scale*kp[i]);for(unsigned j=0;j<3;++j)model.r[i][j]=r[i][j];}
  if(!Refine(model,samples,width,height))return result;
  errors.clear();inliers=0;
- for(const auto& s:samples){double x,y;double e=Project(model,s,x,y)?std::hypot((x-s.x-s.mx)*width*.5,(y-s.y-s.my)*height*.5):1e8;errors.push_back(e);if(e<2.)++inliers;}
+ for(const auto& s:samples){double x,y;double e=Project(model,s,x,y)?std::hypot((x-s.x-s.mx)*width*.5,(y-s.y-s.my)*height*.5):1e8;errors.push_back(e);if(e<tol)++inliers;}
  result.medianPixels=Median(errors);result.inliers=double(inliers)/samples.size();
- result.failure="rigid reprojection residual";if(result.medianPixels>2.||result.inliers<.55)return result;
+ result.failure="rigid reprojection residual";if(result.medianPixels>tol||result.inliers<.45)return result;
  result.projectionX=model.f/aspect;result.projectionY=model.f;
  for(unsigned i=0;i<3;++i){result.translationCoefficient[i]=model.t[i];for(unsigned j=0;j<3;++j)result.rotation[i][j]=model.r[i][j];}
  // Replace the projective initializer with the refined camera transform.

@@ -1,4 +1,5 @@
 #include "entry_detour.h"
+#include "process_mitigations.h"
 
 #include <Windows.h>
 #include <MinHook.h>
@@ -30,6 +31,10 @@ constexpr size_t kForwardRelayBytes = 26;
 // five-byte hotpatch region. Five entry bytes are sufficient to detect later
 // replacement without reaching into an adjacent short function.
 constexpr size_t kVerificationBytes = 5;
+// The bytes after a relocated entry's patch. The trampoline resumes
+// inside them (a relocated prologue is at most 5 + 14 bytes), so a later hook that
+// changed none of them left the trampoline's continuation intact.
+constexpr size_t kTailBytes = 19;
 
 constexpr std::array<uint8_t, 6> kNgxCreateEntry{
     0x40, 0x53, 0x55, 0x56, 0x41, 0x56};
@@ -43,6 +48,9 @@ constexpr std::array<uint8_t, 4> kDlssgPublicEntry{
     0x48, 0x83, 0xEC, 0x58};
 constexpr std::array<uint8_t, 5> kSlInitEntry{
     0x48, 0x89, 0x54, 0x24, 0x10};
+// slSetD3DDevice of the Streamline 2.14 interposer: mov [rsp+8], rbx.
+constexpr std::array<uint8_t, 5> kSlSetD3DDeviceEntry{
+    0x48, 0x89, 0x5C, 0x24, 0x08};
 
 struct Slot
 {
@@ -61,9 +69,13 @@ struct Slot
     std::atomic<void*> forwardRelay{nullptr};
     std::atomic<HMODULE> retainedOwner{nullptr};
     std::atomic<ForwardPreCall> preCall{nullptr};
+    std::atomic<ForwardGate> forwardGate{nullptr};
+    std::atomic<void*> rejectedForwardTarget{nullptr};
     std::atomic<bool> filterForwardArg2{false};
     std::atomic<uintptr_t> requiredForwardArg2{0};
     std::array<uint8_t, kVerificationBytes> relocatedBytes{};
+    std::array<uint8_t, kTailBytes> tailBytes{};
+    std::atomic<bool> tailRecorded{false};
 };
 
 std::array<Slot, kRegistryCapacity> gSlots{};
@@ -111,25 +123,6 @@ bool QueryExecutableImage(void* address, size_t bytes,
         && begin + bytes <= region + memory.RegionSize;
 }
 
-bool MitigationPolicySupported() noexcept
-{
-    PROCESS_MITIGATION_CONTROL_FLOW_GUARD_POLICY cfg{};
-    PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY cet{};
-    if (!GetProcessMitigationPolicy(GetCurrentProcess(),
-            ProcessControlFlowGuardPolicy, &cfg, sizeof(cfg))
-        || !GetProcessMitigationPolicy(GetCurrentProcess(),
-            ProcessUserShadowStackPolicy, &cet, sizeof(cet)))
-        return false;
-
-    // Normal CFG is compatible with the direct branches and executable pages
-    // used here. Strict CFG/XFG and strict non-CET policies are rejected: a
-    // partially usable trampoline is worse than a clean pass-through route.
-    return !cfg.StrictMode && !(cfg.Flags & (1u << 3))
-        && !cet.EnableUserShadowStackStrictMode
-        && !cet.BlockNonCetBinaries
-        && !cet.BlockNonCetBinariesNonEhcont;
-}
-
 size_t ReplayBytes(Kind kind) noexcept
 {
     switch (kind)
@@ -140,6 +133,7 @@ size_t ReplayBytes(Kind kind) noexcept
     case Kind::eNgxRuntimeD3D12CreateFeature:
     case Kind::eNgxRuntimeD3D12EvaluateFeature:
     case Kind::eSlInit:
+    case Kind::eOptiScalerSlSetD3DDevice:
         return 5;
     case Kind::eDlssgSetOptions:
     case Kind::eDlssgGetState:
@@ -174,6 +168,9 @@ bool EntryMatches(Kind kind, const uint8_t* entry) noexcept
     case Kind::eSlInit:
         return std::memcmp(entry, kSlInitEntry.data(),
             kSlInitEntry.size()) == 0;
+    case Kind::eOptiScalerSlSetD3DDevice:
+        return std::memcmp(entry, kSlSetD3DDeviceEntry.data(),
+            kSlSetD3DDeviceEntry.size()) == 0;
     default:
         // Generic Streamline internal entries deliberately use the relocation
         // path; no version-dependent byte pattern is guessed here.
@@ -486,7 +483,57 @@ bool Current(const Slot& slot) noexcept
     return false;
 }
 
-bool PinOwner(Slot& slot) noexcept
+// The bytes after the first five, before the entry is patched.
+void RecordTail(Slot& slot, const uint8_t* entry) noexcept
+{
+    const bool readable = QueryExecutableImage(const_cast<uint8_t*>(entry), kVerificationBytes + kTailBytes,
+        slot.owner.load(std::memory_order_acquire));
+    if (readable)
+        std::memcpy(slot.tailBytes.data(), entry + kVerificationBytes, slot.tailBytes.size());
+    slot.tailRecorded.store(readable, std::memory_order_release);
+}
+
+// An entry whose patch another hook replaced by its own jump (rel32
+// or short) within the first five bytes and nothing after them. That hook's
+// trampoline still runs our jump, and our trampoline resumes at or past entry + 5
+// (a relocated five-byte jump, or a hotpatch entry replaying the whole five-byte
+// first instruction), so it forwards exactly as when the entry is current. Our
+// own patch back in place after such a hook left also counts (its verification
+// failure is sticky).
+bool Overlaid(const Slot& slot) noexcept
+{
+    const Method method = static_cast<Method>(slot.method.load(std::memory_order_acquire));
+    const bool resumesPastEntry = method == Method::eRelocated ? slot.relocatedBytes[0] == 0xE9
+        : method == Method::eHotpatch
+            && ReplayBytes(static_cast<Kind>(slot.kind.load(std::memory_order_acquire))) >= kVerificationBytes;
+    if (!slot.installed.load(std::memory_order_acquire) || !resumesPastEntry
+        || !slot.tailRecorded.load(std::memory_order_acquire)
+        || !slot.original.load(std::memory_order_acquire))
+        return false;
+    const auto* entry = static_cast<const uint8_t*>(slot.target.load(std::memory_order_acquire));
+    if (!entry || !QueryExecutableImage(const_cast<uint8_t*>(entry), kVerificationBytes + kTailBytes,
+            slot.owner.load(std::memory_order_acquire)))
+        return false;
+    return (entry[0] == 0xE9 || entry[0] == 0xEB)
+        && std::memcmp(entry + kVerificationBytes, slot.tailBytes.data(), slot.tailBytes.size()) == 0;
+}
+
+// Declare this before the install lock so its destructor runs after unlocking.
+// FreeLibrary can run a final DLL detach under the loader lock; releasing an
+// unsuccessful attempt's reference while holding gInstallMutex would invert
+// the order used by synchronous entry installation from a DLL callback.
+struct DeferredOwnerRelease
+{
+    HMODULE owner = nullptr;
+
+    ~DeferredOwnerRelease() noexcept
+    {
+        if (owner)
+            FreeLibrary(owner);
+    }
+};
+
+bool PinOwner(Slot& slot, DeferredOwnerRelease& release) noexcept
 {
     if (slot.retainedOwner.load(std::memory_order_acquire))
         return true;
@@ -497,20 +544,18 @@ bool PinOwner(Slot& slot) noexcept
             reinterpret_cast<LPCWSTR>(target), &retained)
         || retained != owner)
     {
-        if (retained)
-            FreeLibrary(retained);
+        release.owner = retained;
         return false;
     }
     slot.retainedOwner.store(retained, std::memory_order_release);
     return true;
 }
 
-void ReleaseOwnerAfterFailure(Slot& slot) noexcept
+void ReleaseOwnerAfterFailure(Slot& slot,
+    DeferredOwnerRelease& release) noexcept
 {
-    HMODULE retained = slot.retainedOwner.exchange(
+    release.owner = slot.retainedOwner.exchange(
         nullptr, std::memory_order_acq_rel);
-    if (retained)
-        FreeLibrary(retained);
 }
 
 bool TryInstallHotpatchLocked(Slot& slot) noexcept
@@ -625,6 +670,7 @@ bool TryInstallHotpatchLocked(Slot& slot) noexcept
         return false;
     }
 
+    RecordTail(slot, entry);
     slot.installed.store(true, std::memory_order_release);
     if (!RestoreProtection(patch, kHotpatchPrefixBytes + 2,
             originalProtection))
@@ -682,6 +728,7 @@ bool TryInstallRelocatedLocked(Slot& slot) noexcept
     }
     std::memcpy(slot.relocatedBytes.data(), target,
         slot.relocatedBytes.size());
+    RecordTail(slot, static_cast<const uint8_t*>(target));
     slot.method.store(static_cast<uint32_t>(Method::eRelocated),
         std::memory_order_release);
     slot.failure.store(static_cast<uint32_t>(Failure::eNone),
@@ -695,7 +742,7 @@ bool TryInstallRelocatedLocked(Slot& slot) noexcept
     return true;
 }
 
-bool ValidateTarget(Slot& slot) noexcept
+bool ValidateTarget(Slot& slot, DeferredOwnerRelease& release) noexcept
 {
     HMODULE owner = slot.owner.load(std::memory_order_acquire);
     void* target = slot.target.load(std::memory_order_acquire);
@@ -710,12 +757,12 @@ bool ValidateTarget(Slot& slot) noexcept
         SetFailure(slot, Failure::eOwnerMismatch);
         return false;
     }
-    if (!MitigationPolicySupported())
+    if (!HookMitigationsSupported())
     {
         SetFailure(slot, Failure::eUnsupportedMitigation);
         return false;
     }
-    if (!PinOwner(slot))
+    if (!PinOwner(slot, release))
     {
         SetFailure(slot, Failure::eTargetPinFailed);
         return false;
@@ -724,7 +771,7 @@ bool ValidateTarget(Slot& slot) noexcept
 }
 
 bool InstallPreparedLocked(Slot& slot, const InstallOptions& options,
-    void*& originalTrampoline) noexcept
+    void*& originalTrampoline, DeferredOwnerRelease& release) noexcept
 {
     originalTrampoline = nullptr;
     if (slot.installed.load(std::memory_order_acquire))
@@ -752,7 +799,7 @@ bool InstallPreparedLocked(Slot& slot, const InstallOptions& options,
         SetFailure(slot, Failure::eHookConflict);
         return false;
     }
-    if (!ValidateTarget(slot))
+    if (!ValidateTarget(slot, release))
         return false;
 
     const bool hotpatchInstalled = TryInstallHotpatchLocked(slot);
@@ -797,7 +844,7 @@ bool InstallPreparedLocked(Slot& slot, const InstallOptions& options,
         originalTrampoline = slot.original.load(std::memory_order_acquire);
         return false;
     }
-    ReleaseOwnerAfterFailure(slot);
+    ReleaseOwnerAfterFailure(slot, release);
     return false;
 }
 
@@ -821,6 +868,11 @@ Snapshot SnapshotFor(size_t index, const Slot& slot) noexcept
     snapshot.current = snapshot.installed
         && snapshot.failure == Failure::eNone && Current(slot);
     snapshot.cachedPointersCovered = snapshot.current;
+    snapshot.forwarding = snapshot.current && slot.forwardRelay.load(std::memory_order_acquire) != nullptr;
+    // Only an install that completed: verification failing later is the other hook.
+    snapshot.overlaid = !snapshot.current && snapshot.installed
+        && (snapshot.failure == Failure::eNone || snapshot.failure == Failure::ePostWriteVerificationFailed)
+        && Overlaid(slot);
     if (snapshot.owner && snapshot.target)
     {
         const uintptr_t base = reinterpret_cast<uintptr_t>(snapshot.owner);
@@ -842,7 +894,15 @@ bool Install(Kind kind, HMODULE owner, void* target, void* hook,
     if (!IsKindValid(kind) || !owner || !target || !hook)
         return false;
 
-    std::lock_guard lock(gInstallMutex);
+    DeferredOwnerRelease release;
+    std::unique_lock lock(gInstallMutex, std::defer_lock);
+    if (!options.nonBlocking)
+        lock.lock();
+    else if (!lock.try_lock())
+        return false;
+    InstallOptions effective = options;
+    if (options.nonBlocking)
+        effective.allowRelocated = false;
     size_t index = 0;
     Slot* slot = ReserveLocked(kind, owner, target, options.generation, index);
     if (!slot)
@@ -857,7 +917,7 @@ bool Install(Kind kind, HMODULE owner, void* target, void* hook,
         return false;
     }
     slot->hook.store(hook, std::memory_order_release);
-    return InstallPreparedLocked(*slot, options, originalTrampoline);
+    return InstallPreparedLocked(*slot, effective, originalTrampoline, release);
 }
 
 bool Install(Kind kind, HMODULE owner, void* target, void* hook,
@@ -869,14 +929,18 @@ bool Install(Kind kind, HMODULE owner, void* target, void* hook,
 
 bool InstallForwarding(Kind kind, HMODULE owner, void* target,
     ForwardPreCall preCall, void*& originalTrampoline,
-    const InstallOptions& options, Handle* installedHandle) noexcept
+    const InstallOptions& options, Handle* installedHandle,
+    ForwardGate gate, void* rejectedTarget) noexcept
 {
     originalTrampoline = nullptr;
     if (installedHandle)
         *installedHandle = {};
-    if (!IsKindValid(kind) || !owner || !target || !preCall)
+    if (!IsKindValid(kind) || !owner || !target || (!preCall && !gate)
+        || (gate != nullptr) != (rejectedTarget != nullptr)
+        || (gate && options.filterForwardArg2))
         return false;
 
+    DeferredOwnerRelease release;
     std::lock_guard lock(gInstallMutex);
     size_t index = 0;
     Slot* slot = ReserveLocked(kind, owner, target, options.generation, index);
@@ -886,12 +950,19 @@ bool InstallForwarding(Kind kind, HMODULE owner, void* target,
         *installedHandle = HandleFor(index, *slot);
 
     ForwardPreCall existing = slot->preCall.load(std::memory_order_acquire);
+    if (slot->installed.load(std::memory_order_acquire)
+        && (slot->forwardGate.load(std::memory_order_acquire) != gate
+            || slot->rejectedForwardTarget.load(std::memory_order_acquire) != rejectedTarget))
+    {
+        SetFailure(*slot, Failure::eHookConflict);
+        return false;
+    }
     if (existing && existing != preCall)
     {
         SetFailure(*slot, Failure::eHookConflict);
         return false;
     }
-    if (existing
+    if ((existing || slot->installed.load(std::memory_order_acquire))
         && (slot->filterForwardArg2.load(std::memory_order_acquire)
                 != options.filterForwardArg2
             || slot->requiredForwardArg2.load(std::memory_order_acquire)
@@ -901,6 +972,8 @@ bool InstallForwarding(Kind kind, HMODULE owner, void* target,
         return false;
     }
     slot->preCall.store(preCall, std::memory_order_release);
+    slot->rejectedForwardTarget.store(rejectedTarget, std::memory_order_release);
+    slot->forwardGate.store(gate, std::memory_order_release);
     slot->requiredForwardArg2.store(options.requiredForwardArg2,
         std::memory_order_release);
     slot->filterForwardArg2.store(options.filterForwardArg2,
@@ -924,7 +997,7 @@ bool InstallForwarding(Kind kind, HMODULE owner, void* target,
     }
     slot->hook.store(relay, std::memory_order_release);
     const bool installed = InstallPreparedLocked(
-        *slot, options, originalTrampoline);
+        *slot, options, originalTrampoline, release);
     if (!installed && !slot->installed.load(std::memory_order_acquire))
     {
         void* stale = slot->forwardRelay.exchange(
@@ -1062,20 +1135,6 @@ const char* FailureName(Failure failure) noexcept
     }
 }
 
-thread_local bool gRejectForwarding = false;
-thread_local uintptr_t gForwardingResult = 0;
-
-void RejectForwarding(uintptr_t result) noexcept
-{
-    gRejectForwarding = true;
-    gForwardingResult = result;
-}
-
-uintptr_t WINAPI RejectedForwarding() noexcept
-{
-    return gForwardingResult;
-}
-
 extern "C" void* WINAPI MfgUnlockDispatchForwarding(
     void* arg1, uintptr_t arg2, const void* arg3, void* arg4,
     uintptr_t arg5, uintptr_t arg6, Slot* slot,
@@ -1088,15 +1147,17 @@ extern "C" void* WINAPI MfgUnlockDispatchForwarding(
         && arg2 != slot->requiredForwardArg2.load(std::memory_order_acquire))
         return original;
     ForwardPreCall callback = slot->preCall.load(std::memory_order_acquire);
+    const size_t index = static_cast<size_t>(slot - gSlots.data());
+    if (ForwardGate gate = slot->forwardGate.load(std::memory_order_acquire))
+    {
+        if (!gate(arg1, arg2, arg3, arg4, arg5, arg6, HandleFor(index, *slot), originalCaller))
+            return slot->rejectedForwardTarget.load(std::memory_order_acquire);
+    }
     if (callback)
     {
-        const size_t index = static_cast<size_t>(slot - gSlots.data());
-        gRejectForwarding = false;
         callback(arg1, arg2, arg3, arg4, arg5, arg6,
             HandleFor(index, *slot), originalCaller);
-        if (gRejectForwarding) return reinterpret_cast<void*>(&RejectedForwarding);
     }
     return original;
 }
 }
-

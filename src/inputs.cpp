@@ -15,9 +15,15 @@
 #include "slboot.h"
 #include "vkhooks.h"
 #include "config.h"
+#include "upscale_scale.h"
 #include "gpu_guard.h"
 #include "xess_provider.h"
+#include "fsr_native.h"
+#include "anr_provider.h"
+#include "dlss_nr.h"
+#include "hud_capture.h"
 #include <windows.h>
+#include <intrin.h>
 #include <detours.h>
 #include <sl.h>
 #include <sl_consts.h>
@@ -29,14 +35,23 @@
 #include <unordered_map>
 #include "input_contract.h"
 #include "resource_state.h"
+#include "fsr2_abi.h"
 #include "rdr_camera.h"
 #include "camera_frame.h"
 #include "neutral_camera.h"
+#include "low_fps_stability.h"
 #include "runtime_errors.h"
 #include "native_restart.h"
 #include "sr_transition.h"
 #include "native_hud.h"
+#include "fg_preset.h"
+#include "frame_probe.h"
+#include "ffx_upscaler.h"
+#include "ngx_standin.h"
+#include "dlss_nr.h"
+#include <vector>
 #include <cstdio>
+#include <cstddef>
 
 // ---- minimal NGX surface (no vendored NGX SDK; layouts match the driver ABI) ----------
 typedef int NVSDK_NGX_Result;
@@ -92,6 +107,10 @@ static NVSDK_NGX_Result GetVirtualF(NVSDK_NGX_Parameter* p,const char* n,float* 
 static NVSDK_NGX_Result GetVirtualUI(NVSDK_NGX_Parameter* p,const char* n,unsigned int* v){return VirtualGet(p,n,v,12);}
 static NVSDK_NGX_Result GetVirtualI(NVSDK_NGX_Parameter* p,const char* n,int* v){return VirtualGet(p,n,v,11);}
 // MSVC overload slots from nvsdk_ngx_params.h, paired with the getters above.
+static void SetVirtualPtr(NVSDK_NGX_Parameter* p,const char* n,void* v){
+  using Setter=void(__cdecl*)(NVSDK_NGX_Parameter*,const char*,void*);
+  reinterpret_cast<Setter>((*reinterpret_cast<void***>(p))[0])(p,n,v);
+}
 static void SetVirtualI(NVSDK_NGX_Parameter* p,const char* n,int v){
   using Setter=void(__cdecl*)(NVSDK_NGX_Parameter*,const char*,int);
   reinterpret_cast<Setter>((*reinterpret_cast<void***>(p))[3])(p,n,v);
@@ -102,10 +121,36 @@ static void SetVirtualF(NVSDK_NGX_Parameter* p,const char* n,float v){
 }
 using CreateFeature1=NVSDK_NGX_Result(__cdecl*)(VkDevice,VkCommandBuffer,unsigned int,NVSDK_NGX_Parameter*,NVSDK_NGX_Handle**);
 static CreateFeature1 originalCreateFeature1{};
+using ReleaseFeature=NVSDK_NGX_Result(__cdecl*)(NVSDK_NGX_Handle*);
+static ReleaseFeature o_NgxRelease{};
+static HMODULE g_ngxModule{};
+using GetProcFn=FARPROC (WINAPI*)(HMODULE,LPCSTR);
+static GetProcFn g_realGetProc=nullptr;
+static void SetVirtualUI(NVSDK_NGX_Parameter* p,const char* n,unsigned v){
+  using Setter=void(__cdecl*)(NVSDK_NGX_Parameter*,const char*,unsigned);
+  reinterpret_cast<Setter>((*reinterpret_cast<void***>(p))[4])(p,n,v);
+}
 static std::mutex g_featureMutex;
-struct SrFeature {int flags;uint64_t generation;};
+// The game keeps its original handle. A preset change swaps the handle behind it.
+struct SrCreateValues {unsigned width=0,height=0,outWidth=0,outHeight=0,creationMask=1,visibilityMask=1;int perfQuality=0,rtx=0,subrects=0;};
+struct SrFeature {int flags;uint64_t generation;NVSDK_NGX_Handle* active;SrCreateValues create;VkDevice device;unsigned preset;};
 static std::unordered_map<const NVSDK_NGX_Handle*,SrFeature> g_srFeatures;
 static uint64_t g_srGeneration=0;
+// In-flight frames can still reference a replaced feature, so it outlives the swap.
+struct RetiredSrFeature {NVSDK_NGX_Handle* handle;uint32_t age;};
+static std::vector<RetiredSrFeature> g_srRetired;
+static constexpr uint32_t kSrRetireEvaluations=8;
+static std::atomic<unsigned> g_srPresetRequested{0},g_srPresetApplied{0};
+static std::atomic<bool> g_srPresetLoaded{false},g_srPresetFailed{false},g_srPresetActive{false};
+static unsigned WantedSrPreset(){
+  if(!g_srPresetLoaded.exchange(true))g_srPresetRequested=unsigned(ReadDLSSPreset());
+  return g_srPresetRequested.load();
+}
+void RequestSrPreset(unsigned preset){g_srPresetLoaded=true;g_srPresetFailed=false;g_srPresetRequested=preset;}
+SrPresetStatus GetSrPresetStatus(){return {WantedSrPreset(),g_srPresetApplied.load(),g_srPresetActive.load(),g_srPresetFailed.load()};}
+static void SetSrPresetHints(NVSDK_NGX_Parameter* params,unsigned preset){
+  for(const char* key:{"DLSS.Hint.Render.Preset.DLAA","DLSS.Hint.Render.Preset.Quality","DLSS.Hint.Render.Preset.Balanced","DLSS.Hint.Render.Preset.Performance","DLSS.Hint.Render.Preset.UltraPerformance","DLSS.Hint.Render.Preset.UltraQuality"})SetVirtualUI(params,key,preset);
+}
 static SrTransition g_srTransition; // protected by g_srMutex
 static std::atomic<int> g_srCreateFlags{-1};   // the game's DLSS-SR feature flags (-1 = not seen yet)
 static bool g_hooked=false; static int g_probeDelay=0;
@@ -142,6 +187,8 @@ struct PreparedFrame { uint32_t index=0; bool ready=false; };
 // submission dependencies, not CPU arrival order. NVIDIA owns token handles;
 // explicit indices and use-time checks also cover handle reuse during loading.
 static DlssActivity dlssActivity;
+static std::atomic<float> g_evalFrameMsEma{16.67f};
+static std::atomic<bool> g_lowFpsCameraActive{false};
 static std::atomic<bool> g_evalSeen{false};     // DLSS-SR filed tags+constants since the last present
 static std::atomic<uint32_t> g_evalTid{0};
 // Reflex sleep is REQUIRED by the Reflex checklist regardless of mode; it was dropped earlier on
@@ -158,6 +205,10 @@ static uint32_t g_presentIndex=0;
 static bool g_presentHasInputs=false;
 static bool g_presentQueued=false;
 static bool g_presentReady=false;
+static bool g_presentMarkersSent=false;
+// Every actual present advances Reflex, including loading/cutscene frames.
+// A producer still recording an older token must never rewind that timeline.
+static uint32_t g_lastMarkerIndex=0;
 static FrameAssociation g_association;
 static std::mutex g_associationMutex;
 static std::mutex g_qMutex;                       // guards the ring below (eval thread vs present thread)
@@ -240,6 +291,28 @@ template <typename Fn> static bool forEachNgxModule(Fn&& fn){
 static void DescribeResource(sl::Resource& r, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage){
   r.width=w; r.height=h; r.nativeFormat=(uint32_t)fmt; r.mipLevels=1; r.arrayLayers=1; r.flags=0;
   r.usage=(uint32_t)usage;
+}
+
+// Layout pair seen at evaluate time; logged only when it changes.
+static void LogInputLayouts(VkImageLayout depth,VkImageLayout mvec){
+  static VkImageLayout lastDepth=VK_IMAGE_LAYOUT_MAX_ENUM,lastMvec=VK_IMAGE_LAYOUT_MAX_ENUM;
+  static unsigned changes=0;
+  if(depth==lastDepth && mvec==lastMvec)return;
+  lastDepth=depth;lastMvec=mvec;
+  if(++changes<=16 || changes%300==0)Log("FG input layouts: depth=%d mv=%d changes=%u",(int)depth,(int)mvec,changes);
+}
+// Same-queue layout change of the game's depth image inside its own command.
+static bool StageDepthLayout(VkCommandBuffer cmd,VkImage image,VkFormat format,VkImageLayout from,VkImageLayout to){
+  const auto barrier=(PFN_vkCmdPipelineBarrier)DeviceFn("vkCmdPipelineBarrier");
+  if(!barrier){InputError(RuntimeErrors::Code::InputState,"vkCmdPipelineBarrier is unavailable for depth layout staging");return false;}
+  VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+  b.srcAccessMask=b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+  b.oldLayout=from;b.newLayout=to;b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;b.image=image;
+  // Depth/stencil layouts are coupled on devices without separateDepthStencilLayouts.
+  b.subresourceRange={format==VK_FORMAT_D32_SFLOAT_S8_UINT||format==VK_FORMAT_D24_UNORM_S8_UINT||format==VK_FORMAT_D16_UNORM_S8_UINT?
+      VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT):VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT),0,1,0,1};
+  barrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,1,&b);
+  return true;
 }
 
 static bool EnsureUIColorImage(VkCommandBuffer cmd, uint32_t w, uint32_t h){
@@ -337,19 +410,84 @@ static bool PrepareFrameData(VkCommandBuffer cmd,const FrameInputs& input,Prepar
   if(Cfg().provider==FGProvider::DLSSG && (!fns.getNewFrameToken || !fns.setTagForFrame || !fns.setConstants)) return false;
 
   ImageState ds{}, msState{};
-  const bool depthTracked=FindImageState(cmd,input.depthImage,ds,input.depthAspect);
-  const bool mvTracked=FindImageState(cmd,input.mvecImage,msState,input.mvecAspect);
+  ImageState dInfo{}, mInfo{};
+  const bool depthKnown=FindImageInfo(input.depthImage,dInfo) && dInfo.format!=VK_FORMAT_UNDEFINED;
+  const bool mvKnown=FindImageInfo(input.mvecImage,mInfo) && mInfo.format!=VK_FORMAT_UNDEFINED;
+  bool depthTracked=FindImageState(cmd,input.depthImage,ds,input.depthAspect);
+  bool mvTracked=FindImageState(cmd,input.mvecImage,msState,input.mvecAspect);
+  auto crossThreadStaleLayout=[](bool tracked,VkImageLayout l){
+    return !tracked || l==VK_IMAGE_LAYOUT_UNDEFINED || l==VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+        l==VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL || l==VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ||
+        l==VK_IMAGE_LAYOUT_PRESENT_SRC_KHR || l==VK_IMAGE_LAYOUT_PREINITIALIZED;
+  };
+  static unsigned depthFallbacks=0,mvFallbacks=0;
+  if(depthKnown && (!depthTracked || (!ReadableLayout(ds.layout) && ds.layout!=VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL && ds.layout!=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL))){
+    if(crossThreadStaleLayout(depthTracked,ds.layout)){
+      const VkImageLayout observed=ds.layout;
+      ds=dInfo;
+      ds.layout=FindReadableFallbackLayout(input.depthImage,true);
+      depthTracked=true;
+      if(++depthFallbacks<=3)LogDebug("FG input depth layout fallback: observed=%d -> %d",(int)observed,(int)ds.layout);
+    }
+  }
+  if(mvKnown && (!mvTracked || !ReadableLayout(msState.layout))){
+    if(crossThreadStaleLayout(mvTracked,msState.layout)){
+      const VkImageLayout observed=msState.layout;
+      msState=mInfo;
+      msState.layout=FindReadableFallbackLayout(input.mvecImage,false);
+      mvTracked=true;
+      if(++mvFallbacks<=3)LogDebug("FG input mvec layout fallback: observed=%d -> %d",(int)observed,(int)msState.layout);
+    }
+  }
   if(!depthTracked || !mvTracked){
     char detail[256];{std::lock_guard<std::mutex> lock(resource_detail::mutex);auto c=resource_detail::commands.find(cmd);snprintf(detail,sizeof(detail),"cmd=%p depth=%p tracked=%d layout=%d mv=%p tracked=%d layout=%d images=%zu commands=%zu thisCmd=%zu",(void*)cmd,(void*)input.depthImage,depthTracked,(int)ds.layout,(void*)input.mvecImage,mvTracked,(int)msState.layout,resource_detail::images.size(),resource_detail::commands.size(),c==resource_detail::commands.end()?0:c->second.size());}InputError(RuntimeErrors::Code::InputState,detail);
     static unsigned blocked=0;
     if(++blocked==1 || blocked%300==0){std::lock_guard<std::mutex> lock(resource_detail::mutex);auto c=resource_detail::commands.find(cmd);Log("FG blocked: metadata images=%zu commands=%zu thisCmd=%zu depthCreated=%d mvCreated=%d",resource_detail::images.size(),resource_detail::commands.size(),c==resource_detail::commands.end()?0:c->second.size(),resource_detail::images.count(input.depthImage)!=0,resource_detail::images.count(input.mvecImage)!=0);}
     return false;
   }
-  if(!ReadableLayout(ds.layout)||!ReadableLayout(msState.layout)){char detail[256];snprintf(detail,sizeof(detail),"cmd=%p depth=%p layout=%d mv=%p layout=%d; observed layout is not readable",(void*)cmd,(void*)input.depthImage,(int)ds.layout,(void*)input.mvecImage,(int)msState.layout);InputError(RuntimeErrors::Code::InputState,detail);return false;}
+  LogInputLayouts(ds.layout,msState.layout);
+  // A depth image whose stencil is still bound as an attachment (DLSS5-NR and
+  // similar NGX hooks) is readable, but Streamline cannot restore that layout.
+  // RDR2 hands depth over in TRANSFER_SRC while its letterbox bars are drawn.
+  // It is staged to DEPTH_STENCIL_READ_ONLY only around the native tag copy.
+  const bool depthStaged=ds.layout==VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL ||
+      ds.layout==VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  if((!ReadableLayout(ds.layout)&&!depthStaged)||!ReadableLayout(msState.layout)){char detail[256];snprintf(detail,sizeof(detail),"cmd=%p depth=%p layout=%d mv=%p layout=%d; observed layout is not readable",(void*)cmd,(void*)input.depthImage,(int)ds.layout,(void*)input.mvecImage,(int)msState.layout);InputError(RuntimeErrors::Code::InputState,detail);return false;}
   InputRecovered(RuntimeErrors::Code::InputState);
   int srf=input.featureFlags;if(srf<0)return false;
+  static double s_prevPrepMs=0.0;
+  const double nowPrepMs=NowMs();
+  if(s_prevPrepMs>0.0){
+    const double dt=nowPrepMs-s_prevPrepMs;
+    if(dt>=4.0 && dt<=200.0){
+      const float clampedDt=(float)(std::min)(dt,120.0);
+      const float prevEma=g_evalFrameMsEma.load(std::memory_order_relaxed);
+      const float nextEma=prevEma*0.85f+clampedDt*0.15f;
+      g_evalFrameMsEma.store(nextEma,std::memory_order_relaxed);
+      const bool active=ShouldRunDerivedCamera(Cfg().cameraSource,Cfg().cameraAudit,nextEma,g_lowFpsCameraActive.load(std::memory_order_relaxed));
+      if(active!=g_lowFpsCameraActive.exchange(active,std::memory_order_relaxed) && Cfg().cameraSource==CameraSource::Neutral){
+        Log("Low-FPS FG stability: derived camera motion %s (rendered=%.1fms / %.1f FPS)",active?"ENABLED":"DISABLED",nextEma,nextEma>0.f?(1000.f/nextEma):0.f);
+      }
+    }
+  }
+  s_prevPrepMs=nowPrepMs;
   float aspect=(float)input.renderW/(float)input.renderH;
   sl::Constants c{};
+  if(IsNativeFsr(Cfg().provider)){if(!BuildNeutralCamera(c,aspect,(srf&kNgxFlagDepthInverted)!=0,input.reset!=0))return false;bool ok=FsrPrepare(cmd,input.depthImage,input.mvecImage,input.renderW,input.renderH,input.activeMvW,input.activeMvH,input.jitterX,input.jitterY,input.mvScaleX,input.mvScaleY,ds,msState,c,srf);prepared.ready=ok;return ok;}
+  if(IsNativeAnr(Cfg().provider)){
+    if(!BuildNeutralCamera(c,aspect,(srf&kNgxFlagDepthInverted)!=0,input.reset!=0))return false;
+    const MvecScale anrMs=MvecScaleForStreamline(input.mvScaleX,input.mvScaleY,input.activeMvW,input.activeMvH,Cfg().mvecScaleNormalized);
+    c.mvecScale=sl::float2(anrMs.x,anrMs.y);
+    const bool useDerivedAnr=g_lowFpsCameraActive.load(std::memory_order_relaxed) || Cfg().cameraSource==CameraSource::Derived;
+    static std::atomic<uint32_t> anrCamToken{0};
+    const uint32_t tok=anrCamToken.fetch_add(1,std::memory_order_relaxed)+1u;
+    if(useDerivedAnr){
+      if(!RecordRenderReprojection(cmd,tok,input.depthImage,input.depthFormat,input.mvecImage,input.mvecFormat,input.renderW,input.renderH,ds.layout,msState.layout,c,input.depthX,input.depthY,input.mvecX,input.mvecY))CancelRenderReprojection(tok);
+      ApplyLatestCameraMotion(tok,c);
+    }
+    bool ok=AnrPrepare(cmd,input.depthImage,input.depthView,input.mvecImage,input.mvecView,input.depthFormat,input.mvecFormat,input.depthW,input.depthH,input.mvecW,input.mvecH,input.renderW,input.renderH,input.activeMvW,input.activeMvH,input.depthX,input.depthY,input.mvecX,input.mvecY,input.jitterX,input.jitterY,input.mvScaleX,input.mvScaleY,ds,msState,c,srf);
+    prepared.ready=ok;return ok;
+  }
   if(IsDX12Bridge(Cfg().provider)){if(!BuildNeutralCamera(c,aspect,(srf&kNgxFlagDepthInverted)!=0,input.reset!=0))return false;bool ok=XessPrepare(cmd,input.depthImage,input.mvecImage,input.renderW,input.renderH,input.activeMvW,input.activeMvH,input.jitterX,input.jitterY,input.mvScaleX,input.mvScaleY,ds,msState,c,srf,{int32_t(input.depthX),int32_t(input.depthY)},{int32_t(input.mvecX),int32_t(input.mvecY)});prepared.ready=ok;if(ok)g_evalSeen.store(true);return ok;}
 
   // Take the newest frame slot; if it already carries a submission we have run ahead of the
@@ -373,8 +511,9 @@ static bool PrepareFrameData(VkCommandBuffer cmd,const FrameInputs& input,Prepar
   sl::ViewportHandle vp{0};
   // Never guess another game's attachment layouts. Only command-local observed
   // barriers and tracked image creation metadata may supply the tag description.
+  const VkImageLayout depthTagLayout=depthStaged?VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:ds.layout;
   sl::Resource depthRes(sl::ResourceType::eTex2d,(void*)input.depthImage,(void*)nullptr,
-      (void*)input.depthView,(uint32_t)ds.layout);
+      (void*)input.depthView,(uint32_t)depthTagLayout);
   sl::Resource mvecRes(sl::ResourceType::eTex2d,(void*)input.mvecImage,(void*)nullptr,
       (void*)input.mvecView,(uint32_t)msState.layout);
   DescribeResource(depthRes,input.depthW,input.depthH,input.depthFormat,
@@ -389,11 +528,15 @@ static bool PrepareFrameData(VkCommandBuffer cmd,const FrameInputs& input,Prepar
   };
   double _t0=NowMs();
   auto tagRes=sl::Result::eErrorInvalidParameter;
-  {std::lock_guard<std::mutex> lock(g_qMutex);
-    if(FrameSlot* slot=QFind(slotIndex);slot && TokenMatches(*slot)){
-      tagRes=fns.setTagForFrame(*slot->tok,vp,tags,2,reinterpret_cast<sl::CommandBuffer*>(cmd));
-      if(tagRes==sl::Result::eOk)slot->taggedIndex=slotIndex;
+  if(!depthStaged || StageDepthLayout(cmd,input.depthImage,input.depthFormat,ds.layout,depthTagLayout)){
+    {std::lock_guard<std::mutex> lock(g_qMutex);
+      if(FrameSlot* slot=QFind(slotIndex);slot && TokenMatches(*slot)){
+        tagRes=fns.setTagForFrame(*slot->tok,vp,tags,2,reinterpret_cast<sl::CommandBuffer*>(cmd));
+        if(tagRes==sl::Result::eOk)slot->taggedIndex=slotIndex;
+      }
     }
+    // eOnlyValidNow copies inside the call above; give the game its layout back.
+    if(depthStaged)StageDepthLayout(cmd,input.depthImage,input.depthFormat,depthTagLayout,ds.layout);
   }
   double _tag=NowMs()-_t0; if(_tag>g_maxTagMs) g_maxTagMs=_tag;
   if(tagRes!=sl::Result::eOk && !g_logTagFail){ g_logTagFail=true; Log("slSetTagForFrame(depth/mvec) failed: %d",(int)tagRes); }
@@ -404,20 +547,23 @@ static bool PrepareFrameData(VkCommandBuffer cmd,const FrameInputs& input,Prepar
   // Streamline normalises: it multiplies this by the mvec extent before the driver sees it, so
   // raw NGX pixel-space values (-1,-1) must be divided by the extent (see mvecscale.h).
   MvecScale ms = MvecScaleForStreamline(input.mvScaleX, input.mvScaleY, input.activeMvW, input.activeMvH, Cfg().mvecScaleNormalized);
-  c.mvecScale = sl::float2(ms.x, ms.y);
+  const float mvecTest=MvecTestScale();
+  c.mvecScale = sl::float2(ms.x*mvecTest, ms.y*mvecTest);
   // Flags straight from the game's DLSS-SR create call when we saw it (PureDark's capture agrees:
   // DepthInverted=1); until then the captured recipe's values.
   c.depthInverted = (srf & kNgxFlagDepthInverted) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
   c.cameraMotionIncluded = sl::Boolean::eTrue;
   c.motionVectors3D = sl::Boolean::eFalse;
   c.motionVectorsJittered = (srf > 0 && (srf & kNgxFlagMVJittered)) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-  c.minRelativeLinearDepthObjectSeparation = Rt().depthSeparation.load(std::memory_order_relaxed);
+  c.minRelativeLinearDepthObjectSeparation = EffectiveDepthSeparation(
+      Rt().depthSeparation.load(std::memory_order_relaxed),
+      g_evalFrameMsEma.load(std::memory_order_relaxed));
   if(input.depthFormat==VK_FORMAT_D32_SFLOAT_S8_UINT && input.mvecFormat==VK_FORMAT_R16G16_SFLOAT)InputCaptureRecord(cmd,slotIndex,input.depthImage,input.mvecImage,input.depthW,input.depthH,input.mvecW,input.mvecH,ds.layout,msState.layout,c);
   double _c0=NowMs();
-  // No GPU reprojection readback on the DLSS-G path anymore: constants are
-  // complete at eval time (identity reprojection), so the ~14-16ms readback
-  // fence wait and the fit are both off the present path.
-  if(Cfg().cameraSource==CameraSource::Derived || Cfg().cameraAudit){
+  // Readback fence is non-blocking (ApplyLatestCameraMotion only consumes completed fences);
+  // auto-enables when rendered FPS drops below ~41 FPS so fast pans keep working cleanly.
+  if(FrameProbeEnabled())FrameProbeRecord(cmd,FrameProbeKind::Motion,input.mvecImage,msState.layout,input.mvecX,input.mvecY,input.activeMvW,input.activeMvH,slotIndex);
+  if(g_lowFpsCameraActive.load(std::memory_order_relaxed) || Cfg().cameraSource==CameraSource::Derived || Cfg().cameraAudit){
     if(!RecordRenderReprojection(cmd,slotIndex,input.depthImage,input.depthFormat,input.mvecImage,input.mvecFormat,input.renderW,input.renderH,ds.layout,msState.layout,c,input.depthX,input.depthY,input.mvecX,input.mvecY))CancelRenderReprojection(slotIndex);
   }
   bool cameraQueued=false;
@@ -547,6 +693,224 @@ static void ReadFrameInputs(const NVSDK_NGX_Parameter* params,FrameInputs& input
         input.jitterX,input.jitterY,input.mvScaleX,input.mvScaleY); }
 }
 
+PFN_vkGetDeviceProcAddr NativeDeviceProcAddr();
+// ---- live DLSS preset change ----------------------------------------------------------
+// Called on the SR thread with g_srMutex held. Creation records into the game's own
+// command buffer, right before the evaluate that first uses the new feature.
+static void ApplySrPreset(VkCommandBuffer cmd,const NVSDK_NGX_Handle* gameHandle,NVSDK_NGX_Parameter* params){
+  const unsigned wanted=WantedSrPreset();
+  static unsigned s_pendingPreset=~0u;
+  static uint64_t s_pendingTick=0;
+  SrCreateValues values{};VkDevice device{};int flags=-1;
+  NVSDK_NGX_Handle* oldActive=nullptr;
+  unsigned oldPreset=0;
+  {std::lock_guard<std::mutex> lock(g_featureMutex);auto feature=g_srFeatures.find(gameHandle);
+    if(feature==g_srFeatures.end() || feature->second.preset==wanted || !g_srRetired.empty())return;
+    if(!cmd || !params || !feature->second.create.width || !feature->second.create.outWidth)return;
+    const uint64_t nowTick=GetTickCount64();
+    if(wanted!=s_pendingPreset){s_pendingPreset=wanted;s_pendingTick=nowTick;return;}
+    if(nowTick-s_pendingTick<400ull)return;
+    values=feature->second.create;device=feature->second.device;flags=feature->second.flags;
+    oldActive=feature->second.active;oldPreset=feature->second.preset;}
+  if(!o_NgxRelease && g_ngxModule && g_realGetProc)o_NgxRelease=(ReleaseFeature)g_realGetProc(g_ngxModule,"NVSDK_NGX_VULKAN_ReleaseFeature");
+  if(!o_NgxRelease){g_srPresetFailed=true;Log("DLSS preset change refused: release entry unavailable");return;}
+  PFN_vkDeviceWaitIdle waitIdle=nullptr;
+  if(device){
+    auto gdpa=NativeDeviceProcAddr();
+    if(gdpa)waitIdle=(PFN_vkDeviceWaitIdle)gdpa(device,"vkDeviceWaitIdle");
+  }
+  auto populateParams=[&](unsigned presetVal){
+    SetVirtualUI(params,"Width",values.width);SetVirtualUI(params,"Height",values.height);
+    SetVirtualUI(params,"OutWidth",values.outWidth);SetVirtualUI(params,"OutHeight",values.outHeight);
+    SetVirtualUI(params,"CreationNodeMask",values.creationMask);SetVirtualUI(params,"VisibilityNodeMask",values.visibilityMask);
+    SetVirtualI(params,"PerfQualityValue",values.perfQuality);SetVirtualI(params,"RTXValue",values.rtx);
+    SetVirtualI(params,"DLSS.Enable.Output.Subrects",values.subrects);
+    if(flags>=0)SetVirtualI(params,"DLSS.Feature.Create.Flags",flags);
+    SetSrPresetHints(params,presetVal);
+  };
+  if(device && waitIdle && oldActive){
+    waitIdle(device);
+    std::vector<NVSDK_NGX_Handle*> retiredNow;
+    {std::lock_guard<std::mutex> lock(g_featureMutex);
+      for(auto& r:g_srRetired)retiredNow.push_back(r.handle);
+      g_srRetired.clear();}
+    for(auto* rh:retiredNow)o_NgxRelease(rh);
+    o_NgxRelease(oldActive);
+    populateParams(wanted);
+    NVSDK_NGX_Handle* next{};
+    const auto result=originalCreateFeature1(device,cmd,1,params,&next);
+    if(result!=NGX_Success || !next){
+      g_srPresetFailed=true;
+      Log("DLSS preset change failed: requested=%u result=0x%x; restoring previous preset=%u",wanted,(unsigned)result,oldPreset);
+      populateParams(oldPreset);
+      NVSDK_NGX_Handle* fallback{};
+      if(originalCreateFeature1(device,cmd,1,params,&fallback)==NGX_Success && fallback){
+        std::lock_guard<std::mutex> lock(g_featureMutex);
+        auto feature=g_srFeatures.find(gameHandle);
+        if(feature!=g_srFeatures.end()){feature->second.active=fallback;feature->second.generation=++g_srGeneration;}
+      }
+      return;
+    }
+    {std::lock_guard<std::mutex> lock(g_featureMutex);auto feature=g_srFeatures.find(gameHandle);
+      if(feature==g_srFeatures.end()){o_NgxRelease(next);return;}
+      feature->second.active=next;feature->second.preset=wanted;feature->second.generation=++g_srGeneration;}
+    g_srPresetApplied=wanted;g_srPresetFailed=false;
+    Log("DLSS preset applied live: requested=%u render=%ux%u output=%ux%u",wanted,values.width,values.height,values.outWidth,values.outHeight);
+    return;
+  }
+  {std::lock_guard<std::mutex> lock(g_featureMutex);auto feature=g_srFeatures.find(gameHandle);
+    if(feature!=g_srFeatures.end())feature->second.preset=wanted;}
+  populateParams(wanted);
+  NVSDK_NGX_Handle* next{};
+  const auto result=originalCreateFeature1 && device?originalCreateFeature1(device,cmd,1,params,&next):o_NgxCreateFeature?o_NgxCreateFeature(cmd,1,params,&next):(NVSDK_NGX_Result)0;
+  if(result!=NGX_Success || !next){g_srPresetFailed=true;Log("DLSS preset change failed: requested=%u result=0x%x; previous feature kept",wanted,(unsigned)result);return;}
+  {std::lock_guard<std::mutex> lock(g_featureMutex);auto feature=g_srFeatures.find(gameHandle);
+    if(feature==g_srFeatures.end()){g_srRetired.push_back({next,0});return;}
+    g_srRetired.push_back({feature->second.active,0});
+    feature->second.active=next;feature->second.generation=++g_srGeneration;}
+  g_srPresetApplied=wanted;g_srPresetFailed=false;
+  Log("DLSS preset applied live: requested=%u render=%ux%u output=%ux%u",wanted,values.width,values.height,values.outWidth,values.outHeight);
+}
+static void RetireSrFeatures(){
+  std::vector<NVSDK_NGX_Handle*> expired;
+  {std::lock_guard<std::mutex> lock(g_featureMutex);
+    for(size_t i=0;i<g_srRetired.size();){if(++g_srRetired[i].age<kSrRetireEvaluations){++i;continue;}expired.push_back(g_srRetired[i].handle);g_srRetired.erase(g_srRetired.begin()+i);}}
+  for(auto* handle:expired){const auto result=o_NgxRelease(handle);if(result!=NGX_Success)Log("DLSS preset: retired feature release result=0x%x",(unsigned)result);}
+}
+static NVSDK_NGX_Result __cdecl h_NgxRelease(NVSDK_NGX_Handle* handle){
+  NVSDK_NGX_Handle* target=handle;
+  if(!IsGpuBlocked()){std::lock_guard<std::mutex> lock(g_featureMutex);auto feature=g_srFeatures.find(handle);
+    if(feature!=g_srFeatures.end()){target=feature->second.active;g_srFeatures.erase(feature);if(g_srFeatures.empty())g_srPresetActive=false;}}
+  if(!IsGpuBlocked())FfxUpscaleRelease(handle);
+  return o_NgxRelease(target);
+}
+
+// ---- Game upscaler = FSR: the game keeps DLSS, the DLSS evaluate records FSR instead -----
+// The game's own FSR 2 path is not usable on Vulkan (its pass reads render targets the game
+// only allocates on DX12 and crashes), so the DLSS inputs feed the FidelityFX SDK upscaler.
+PFN_vkGetDeviceProcAddr NativeDeviceProcAddr();
+static std::atomic<bool> g_fsrForDlssActive{false};
+bool FsrForDlssActive(){return g_fsrForDlssActive.load();}
+// The stand-in NGX core has no DLSS of its own, so its evaluate always records FSR.
+static bool GameFsrChosen(){return LiveGameUpscaler()==GameUpscaler::FSR || NgxStandinActive();}
+static bool g_forceUpscaleReset=false;   // set for the first frame after a DLSS <-> FSR switch
+static uint32_t FfxStateFromLayout(VkImageLayout layout,bool output){
+  switch(layout){
+    case VK_IMAGE_LAYOUT_GENERAL:return 1u<<1;                                  // UNORDERED_ACCESS
+    case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+    case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+    case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:return 1u<<2;                  // COMPUTE_READ
+    case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:return 1u<<4;
+    case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:return 1u<<5;
+    case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:return 1u<<8;
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:return 1u<<9;
+    default:return output?(1u<<1):(1u<<2);   // NGX contract: inputs sampled, output written as storage
+  }
+}
+static bool NgxImage(VkCommandBuffer cmd,NVSDK_NGX_Parameter* p,const char* name,FfxUpscaleImage& out,bool output,VkImageLayout& layout){
+  out=FfxUpscaleImage{};layout=VK_IMAGE_LAYOUT_UNDEFINED;
+  void* ptr=nullptr;
+  if(!p_GetVoidPointer || p_GetVoidPointer(p,name,&ptr)!=NGX_Success || !ptr)return false;
+  auto* r=reinterpret_cast<NVSDK_NGX_Resource_VK*>(ptr);
+  if(r->Type!=0 || !r->Resource.ImageViewInfo.Image)return false;
+  const auto& iv=r->Resource.ImageViewInfo;
+  ImageState info{};const bool known=FindImageInfo(iv.Image,info);
+  ImageState state{};if(FindImageState(cmd,iv.Image,state))layout=state.layout;
+  out.image=iv.Image;
+  out.format=known && info.format!=VK_FORMAT_UNDEFINED?info.format:iv.Format;
+  out.usage=known && info.usage?info.usage:(output?(VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT):VK_IMAGE_USAGE_SAMPLED_BIT);
+  out.width=known && info.width?info.width:iv.Width;out.height=known && info.height?info.height:iv.Height;
+  out.state=FfxStateFromLayout(layout,output);
+  return out.width && out.height && out.format!=VK_FORMAT_UNDEFINED;
+}
+// True: the upscale was recorded into cmd and NGX must not run.
+static bool FsrForDlss(VkCommandBuffer cmd,const NVSDK_NGX_Handle* handle,const NVSDK_NGX_Parameter* params,int ngxFlags,const FrameInputs& input){
+  static unsigned failures=0;
+  auto fail=[&](const char* why){if(failures++<4)Log("FSR for DLSS: %s; DLSS runs this frame",why);return false;};
+  if(!cmd || !params)return fail("no command buffer or parameters");
+  auto* p=const_cast<NVSDK_NGX_Parameter*>(params);
+  SrCreateValues values{};VkDevice device{};
+  {std::lock_guard<std::mutex> lock(g_featureMutex);auto feature=g_srFeatures.find(handle);if(feature!=g_srFeatures.end()){values=feature->second.create;device=feature->second.device;}}
+  if(!device)device=gDevice;
+  FfxUpscaleSetup setup{};
+  setup.device=device;setup.physical=gPhysicalDevice;setup.getDeviceProc=NativeDeviceProcAddr();
+  if(!setup.device || !setup.physical || !setup.getDeviceProc)return fail("Vulkan device not known");
+  // NGX feature flags -> FFX upscale flags (same meaning, FFX has display-res MV instead of low-res MV).
+  uint32_t flags=0;
+  if(ngxFlags&kNgxFlagIsHDR)flags|=1u<<0;
+  if(!(ngxFlags&kNgxFlagMVLowRes))flags|=1u<<1;
+  if(ngxFlags&kNgxFlagMVJittered)flags|=1u<<2;
+  if(ngxFlags&kNgxFlagDepthInverted)flags|=1u<<3;
+  if(ngxFlags&kNgxFlagAutoExposure)flags|=1u<<5;
+  FfxUpscaleCall call{};call.cmd=cmd;
+  VkImageLayout colorLayout{},depthLayout{},motionLayout{},outputLayout{},exposureLayout{};
+  if(!NgxImage(cmd,p,"Color",call.color,false,colorLayout) || !NgxImage(cmd,p,"Depth",call.depth,false,depthLayout) ||
+     !NgxImage(cmd,p,"MotionVectors",call.motion,false,motionLayout) || !NgxImage(cmd,p,"Output",call.output,true,outputLayout))
+    return fail("DLSS images not readable");
+  if(!(ngxFlags&kNgxFlagAutoExposure))NgxImage(cmd,p,"ExposureTexture",call.exposure,false,exposureLayout);
+  setup.flags=flags|(1u<<6);   // dynamic resolution: the render subrect may change between frames
+  setup.maxRenderW=values.width?values.width:call.color.width;setup.maxRenderH=values.height?values.height:call.color.height;
+  setup.displayW=values.outWidth?values.outWidth:call.output.width;setup.displayH=values.outHeight?values.outHeight:call.output.height;
+  call.renderW=input.valid && input.renderW?input.renderW:setup.maxRenderW;
+  call.renderH=input.valid && input.renderH?input.renderH:setup.maxRenderH;
+  if(call.renderW>call.color.width)call.renderW=call.color.width;if(call.renderH>call.color.height)call.renderH=call.color.height;
+  float f=0;unsigned u=0;
+  call.jitterX=p_GetF && p_GetF(p,"Jitter.Offset.X",&f)==NGX_Success?f:0.f;
+  call.jitterY=p_GetF && p_GetF(p,"Jitter.Offset.Y",&f)==NGX_Success?f:0.f;
+  call.mvScaleX=p_GetF && p_GetF(p,"MV.Scale.X",&f)==NGX_Success && f!=0.f?f:1.f;
+  call.mvScaleY=p_GetF && p_GetF(p,"MV.Scale.Y",&f)==NGX_Success && f!=0.f?f:1.f;
+  call.preExposure=p_GetF && p_GetF(p,"DLSS.Pre.Exposure",&f)==NGX_Success && f>0.f?f:1.f;
+  call.reset=(p_GetUI && p_GetUI(p,"Reset",&u)==NGX_Success && u!=0) || g_forceUpscaleReset;
+  const float sharpness=p_GetF && p_GetF(p,"Sharpness",&f)==NGX_Success?f:0.f;
+  call.sharpen=sharpness>0.f;call.sharpness=sharpness>1.f?1.f:sharpness;
+  static double last=0;const double now=NowMs();
+  call.frameTimeMs=last>0 && now-last>0.5 && now-last<200?float(now-last):16.7f;last=now;
+  // RDR2's own FSR 2 integration passes these camera values.
+  call.cameraNear=0.15f;call.cameraFar=10000.f;call.fovY=0.7854f;
+  static bool logged=false;
+  if(!logged){logged=true;
+    Log("FSR for DLSS: flags=0x%x(ngx 0x%x) render=%ux%u max=%ux%u output=%ux%u color fmt=%d layout=%d, depth fmt=%d layout=%d, motion fmt=%d layout=%d, output fmt=%d layout=%d, exposure=%p, jitter=(%.4f,%.4f) mvScale=(%.2f,%.2f) preExposure=%.3f sharpness=%.2f",
+        setup.flags,ngxFlags,call.renderW,call.renderH,setup.maxRenderW,setup.maxRenderH,setup.displayW,setup.displayH,
+        (int)call.color.format,(int)colorLayout,(int)call.depth.format,(int)depthLayout,(int)call.motion.format,(int)motionLayout,(int)call.output.format,(int)outputLayout,
+        (void*)call.exposure.image,call.jitterX,call.jitterY,call.mvScaleX,call.mvScaleY,call.preExposure,sharpness);}
+  if(!FfxUpscaleDispatch(handle,setup,call,Cfg().fsrUpscaler==FSRUpscaler::FSR3))return fail("FidelityFX dispatch refused");
+  return true;
+}
+
+static std::atomic<uint64_t> g_nrEvalSerial{0};
+struct ScopedPreDlssColor {
+  NVSDK_NGX_Parameter* params{};
+  PFN_NgxGetVoidPointer getPtr{};
+  PFN_NgxGetUI getUi{};
+  void(*setPtr)(NVSDK_NGX_Parameter*,const char*,void*){};
+  void(*setUi)(NVSDK_NGX_Parameter*,const char*,unsigned){};
+  void* origColor{};
+  unsigned origBaseX{0}, origBaseY{0};
+  bool hadColor{false}, hadBaseX{false}, hadBaseY{false}, active{false};
+  void Override(NVSDK_NGX_Resource_VK* replacement) {
+    if (!params || !getPtr || !setPtr || !replacement) return;
+    if (getPtr(params, "Color", &origColor) != NGX_Success || !origColor) return;
+    hadColor = true;
+    if (getUi && getUi(params, "DLSS.Input.Color.Subrect.Base.X", &origBaseX) == NGX_Success) hadBaseX = true;
+    if (getUi && getUi(params, "DLSS.Input.Color.Subrect.Base.Y", &origBaseY) == NGX_Success) hadBaseY = true;
+    setPtr(params, "Color", replacement);
+    if (setUi) {
+      setUi(params, "DLSS.Input.Color.Subrect.Base.X", 0u);
+      setUi(params, "DLSS.Input.Color.Subrect.Base.Y", 0u);
+    }
+    active = true;
+  }
+  void Restore() {
+    if (!active || !params) return;
+    if (hadColor && setPtr) setPtr(params, "Color", origColor);
+    if (hadBaseX && setUi) setUi(params, "DLSS.Input.Color.Subrect.Base.X", origBaseX);
+    if (hadBaseY && setUi) setUi(params, "DLSS.Input.Color.Subrect.Base.Y", origBaseY);
+    active = false;
+  }
+  ~ScopedPreDlssColor() { Restore(); }
+};
+
 // ---- the evaluate detour --------------------------------------------------------------
 static thread_local bool g_inEval=false;
 static NVSDK_NGX_Result __cdecl h_NgxEvaluate(VkCommandBuffer cmd, const NVSDK_NGX_Handle* h,
@@ -572,10 +936,19 @@ static NVSDK_NGX_Result __cdecl h_NgxEvaluate(VkCommandBuffer cmd, const NVSDK_N
   // and failed creations cannot inherit whichever flags were read last.
   if(featureFlags<0){g_inEval=false;g_wdPos.store(0);return o_NgxEvaluate(cmd,h,params,cb);}
   std::lock_guard<std::mutex> srLock(g_srMutex);
+  const bool fsrChosen=GameFsrChosen();
+  static int lastChoice=-1;const bool upscalerSwitched=lastChoice>=0 && lastChoice!=int(fsrChosen);
+  if(upscalerSwitched)Log("Game upscaler switched live to %s",fsrChosen?"FSR":"DLSS");
+  lastChoice=int(fsrChosen);g_forceUpscaleReset=upscalerSwitched;
+  if(!fsrChosen)ApplySrPreset(cmd,h,const_cast<NVSDK_NGX_Parameter*>(params));
+  RetireSrFeatures();
+  const NVSDK_NGX_Handle* activeHandle=h;
+  {std::lock_guard<std::mutex> lock(g_featureMutex);auto feature=g_srFeatures.find(h);if(feature!=g_srFeatures.end()){featureGeneration=feature->second.generation;activeHandle=feature->second.active;}}
   FrameInputs input{};PreparedFrame prepared{};
   if(params)ReadFrameInputs(params,input,featureFlags);
   const bool qualityTransition=Cfg().provider==FGProvider::DLSSG && input.valid && g_srTransition.Changed(featureGeneration,input.renderW,input.renderH);
-  ScopedSrTransition<NVSDK_NGX_Parameter> transition(const_cast<NVSDK_NGX_Parameter*>(params),qualityTransition,p_GetI,p_GetF,SetVirtualI,SetVirtualF);
+  // A live upscaler switch resets history the same way a quality change does (DLSS reads Reset).
+  ScopedSrTransition<NVSDK_NGX_Parameter> transition(const_cast<NVSDK_NGX_Parameter*>(params),qualityTransition || (upscalerSwitched && !fsrChosen),p_GetI,p_GetF,SetVirtualI,SetVirtualF);
   if(transition.resetWritten)input.reset=1;
   if(qualityTransition)Log("DLSS SR quality transition: generation=%llu render=%ux%u gameReset=%d resetApplied=%d preExposure=%g repaired=%d exposureScale=%g repaired=%d",(unsigned long long)featureGeneration,input.renderW,input.renderH,transition.originalReset,transition.resetWritten,transition.originalPreExposure,transition.preExposureWritten,transition.originalExposureScale,transition.exposureScaleWritten);
   if(!isDlssg && params){
@@ -583,13 +956,80 @@ static NVSDK_NGX_Result __cdecl h_NgxEvaluate(VkCommandBuffer cmd, const NVSDK_N
     else InvalidateRdrCameraHistory();
   }
 
+  DlssNrFrame nrFrame{};
+  NVSDK_NGX_Resource_VK preColorRes{};
+  ScopedPreDlssColor preColorGuard{const_cast<NVSDK_NGX_Parameter*>(params),p_GetVoidPointer,p_GetUI,SetVirtualPtr,SetVirtualUI};
+  if(!isDlssg && cmd && params && input.valid && p_GetVoidPointer){
+    nrFrame.depthImage=input.depthImage;
+    nrFrame.depthView=input.depthView;
+    nrFrame.depthFormat=input.depthFormat;
+    nrFrame.depthW=input.depthW;
+    nrFrame.depthH=input.depthH;
+    nrFrame.depthX=input.depthX;
+    nrFrame.depthY=input.depthY;
+    nrFrame.renderW=input.renderW;
+    nrFrame.renderH=input.renderH;
+    nrFrame.mvecImage=input.mvecImage;
+    nrFrame.mvecView=input.mvecView;
+    nrFrame.mvecFormat=input.mvecFormat;
+    nrFrame.mvecW=input.mvecW;
+    nrFrame.mvecH=input.mvecH;
+    nrFrame.mvecX=input.mvecX;
+    nrFrame.mvecY=input.mvecY;
+    nrFrame.activeMvW=input.activeMvW;
+    nrFrame.activeMvH=input.activeMvH;
+    nrFrame.mvScaleX=input.mvScaleX;
+    nrFrame.mvScaleY=input.mvScaleY;
+    nrFrame.featureFlags=input.featureFlags;
+    nrFrame.reset=input.reset;
+    void* colPtr=nullptr;
+    if(p_GetVoidPointer(const_cast<NVSDK_NGX_Parameter*>(params),"Color",&colPtr)==NGX_Success && colPtr){
+      auto* colRes=reinterpret_cast<NVSDK_NGX_Resource_VK*>(colPtr);
+      if(colRes->Type==0){
+        auto& civ=colRes->Resource.ImageViewInfo;
+        ImageState colInfo{};
+        VkFormat colFmt=civ.Format;
+        uint32_t colW=civ.Width,colH=civ.Height;
+        if((colFmt==VK_FORMAT_UNDEFINED || !colW || !colH) && civ.Image && FindImageInfo(civ.Image,colInfo)){
+          if(colFmt==VK_FORMAT_UNDEFINED)colFmt=colInfo.format;
+          if(!colW)colW=colInfo.width;
+          if(!colH)colH=colInfo.height;
+        }
+        ImageState colState{};
+        VkImageLayout colLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if(civ.Image && FindImageState(cmd,civ.Image,colState) && colState.layout!=VK_IMAGE_LAYOUT_UNDEFINED)colLayout=colState.layout;
+        unsigned colX=0,colY=0;
+        if(p_GetUI){p_GetUI(const_cast<NVSDK_NGX_Parameter*>(params),"DLSS.Input.Color.Subrect.Base.X",&colX);p_GetUI(const_cast<NVSDK_NGX_Parameter*>(params),"DLSS.Input.Color.Subrect.Base.Y",&colY);}
+        nrFrame.colorImage=civ.Image;
+        nrFrame.colorView=civ.ImageView;
+        nrFrame.colorFormat=colFmt;
+        nrFrame.colorLayout=colLayout;
+        nrFrame.colorW=colW;
+        nrFrame.colorH=colH;
+        nrFrame.colorX=colX;
+        nrFrame.colorY=colY;
+        VkImage preImg{};VkImageView preView{};VkFormat preFmt{};uint32_t preW=0,preH=0;
+        if(DlssNrApplyPreDlss(cmd,nrFrame,preImg,preView,preFmt,preW,preH)){
+          preColorRes.Resource.ImageViewInfo={preView,preImg,{VK_IMAGE_ASPECT_COLOR_BIT,0u,1u,0u,1u},preFmt,preW,preH};
+          preColorRes.Type=0;
+          preColorRes.ReadWrite=false;
+          preColorGuard.Override(&preColorRes);
+        }
+      }
+    }
+  }
+
   g_wdPos.store(11);
-  NVSDK_NGX_Result r = o_NgxEvaluate(cmd,h,params,cb);
+  const bool fsrRecorded=fsrChosen && FsrForDlss(cmd,h,params,featureFlags,input);
+  g_fsrForDlssActive.store(fsrRecorded);
+  NVSDK_NGX_Result r = fsrRecorded?NGX_Success:o_NgxEvaluate(cmd,activeHandle,params,cb);
+  preColorGuard.Restore();
   transition.Restore();
   dlssActivity.Completed(GetTickCount64(),r==NGX_Success && input.valid);
   if(Cfg().provider==FGProvider::DLSSG && input.valid)g_srTransition.Commit(featureGeneration,input.renderW,input.renderH,r==NGX_Success);
   g_wdPos.store(12);
   if(Cfg().provider==FGProvider::DLSSG)CommitFrameData(cmd,prepared,r==NGX_Success);
+  if(IsNativeFsr(Cfg().provider) || IsNativeAnr(Cfg().provider)){const bool accepted=prepared.ready && r==NGX_Success;if(accepted)g_evalSeen.store(true);CommitRdrCamera(accepted);}
   if(IsDX12Bridge(Cfg().provider)){
     // A recorded snapshot is accepted only after the game's SR evaluation
     // succeeds. Without this commit, ApplyNeutralCamera resets EVERY frame.
@@ -603,6 +1043,31 @@ static NVSDK_NGX_Result __cdecl h_NgxEvaluate(VkCommandBuffer cmd, const NVSDK_N
     if(p_GetVoidPointer(const_cast<NVSDK_NGX_Parameter*>(params),"Output",&outPtr)==NGX_Success && outPtr){
       auto* res=reinterpret_cast<NVSDK_NGX_Resource_VK*>(outPtr);
       auto& iv=res->Resource.ImageViewInfo;
+      VkFormat outFmt=iv.Format;
+      uint32_t outW=iv.Width,outH=iv.Height;
+      if((outFmt==VK_FORMAT_UNDEFINED || !outW || !outH) && iv.Image){
+        ImageState outInfo{};
+        if(FindImageInfo(iv.Image,outInfo)){
+          if(outFmt==VK_FORMAT_UNDEFINED)outFmt=outInfo.format;
+          if(!outW)outW=outInfo.width;
+          if(!outH)outH=outInfo.height;
+        }
+      }
+      if(iv.Image && iv.ImageView && outFmt!=VK_FORMAT_UNDEFINED && outW && outH){
+        nrFrame.outputImage=iv.Image;
+        nrFrame.outputView=iv.ImageView;
+        nrFrame.outputFormat=outFmt;
+        nrFrame.outW=outW;
+        nrFrame.outH=outH;
+        ImageState dInfo{},dState{},mInfo{},mState{};
+        if(input.depthImage)FindImageInfo(input.depthImage,dInfo);
+        if(input.depthImage)FindImageState(cmd,input.depthImage,dState,input.depthAspect);
+        if(input.mvecImage)FindImageInfo(input.mvecImage,mInfo);
+        if(input.mvecImage)FindImageState(cmd,input.mvecImage,mState,input.mvecAspect);
+        DlssNrRecordFinishedInputs(cmd,nrFrame,dState.layout,dInfo.usage,mState.layout,mInfo.usage,g_nrEvalSerial.fetch_add(1,std::memory_order_relaxed)+1u);
+        DlssNrApply(cmd,nrFrame);
+      }
+      if(FrameProbeEnabled() && prepared.ready && iv.Image){ImageState outputState{};if(FindImageState(cmd,iv.Image,outputState))FrameProbeRecord(cmd,FrameProbeKind::Output,iv.Image,outputState.layout,0,0,iv.Width,iv.Height,prepared.index);else{static bool noted=false;if(!noted){noted=true;Log("Frame probe: DLSS output layout unknown in this command");}}}
       if(iv.Image && iv.ImageView && iv.Format!=VK_FORMAT_UNDEFINED)
         TagHUDLessColor(prepared.ready && r==NGX_Success?prepared.index:0,cmd,iv.Image,iv.ImageView,iv.Format,iv.Width,iv.Height);
     }
@@ -614,38 +1079,138 @@ static NVSDK_NGX_Result __cdecl h_NgxEvaluate(VkCommandBuffer cmd, const NVSDK_N
 
 // Feature creation is transactional too. Flags belong to the returned SR
 // handle, not a global last-created feature or a failed creation attempt.
-static void RegisterSrFeature(unsigned id,NVSDK_NGX_Parameter* params,NVSDK_NGX_Handle** handle,NVSDK_NGX_Result result){
+static void PrepareSrCreate(unsigned id,NVSDK_NGX_Parameter* params){
+  if(id!=1 || !params)return;
+  const unsigned wanted=WantedSrPreset();
+  if(wanted)SetSrPresetHints(params,wanted);
+  const auto scaleMode=ClampUpscaleScaleMode(LiveResolutionScale());
+  if(scaleMode!=UpscaleScaleMode::GameDefault)SetVirtualI(params,"PerfQualityValue",UpscaleNgxPerfQuality(scaleMode));
+}
+using OptimalSettingsFn=NVSDK_NGX_Result(__cdecl*)(NVSDK_NGX_Parameter*);
+static std::atomic<OptimalSettingsFn> g_origOptimalSettings{nullptr};
+static std::mutex g_optCallbackMutex;
+static NVSDK_NGX_Result __cdecl h_OptimalSettingsCallback(NVSDK_NGX_Parameter* p){
+  OptimalSettingsFn orig=g_origOptimalSettings.load(std::memory_order_acquire);
+  NVSDK_NGX_Result r=orig?orig(p):NGX_Success;
+  const auto mode=ClampUpscaleScaleMode(LiveResolutionScale());
+  if(mode!=UpscaleScaleMode::GameDefault && p){
+    unsigned dispW=0,dispH=0;
+    if(GetVirtualUI(p,"Width",&dispW)==NGX_Success && GetVirtualUI(p,"Height",&dispH)==NGX_Success && dispW && dispH){
+      uint32_t rw=dispW,rh=dispH;
+      ComputeScaledDimensions(dispW,dispH,mode,rw,rh);
+      SetVirtualUI(p,"OutWidth",rw);SetVirtualUI(p,"OutHeight",rh);
+      SetVirtualUI(p,"DLSS.Get.Dynamic.Max.Render.Width",dispW);SetVirtualUI(p,"DLSS.Get.Dynamic.Max.Render.Height",dispH);
+      SetVirtualUI(p,"DLSS.Get.Dynamic.Min.Render.Width",rw);SetVirtualUI(p,"DLSS.Get.Dynamic.Min.Render.Height",rh);
+      SetVirtualF(p,"Sharpness",0.f);
+      static std::atomic<int> logs{0};
+      if(logs.fetch_add(1)<6)Log("Resolution scale (DLSS/FSR slot): mode=%d display=%ux%u -> render=%ux%u",(int)mode,dispW,dispH,rw,rh);
+      return NGX_Success;
+    }
+  }
+  return r;
+}
+static void PatchOptimalSettings(NVSDK_NGX_Parameter* p){
+  if(!p || !*reinterpret_cast<void***>(p))return;
+  void* cb=nullptr;
+  if(GetVirtualVoid(p,"DLSSOptimalSettingsCallback",&cb)==NGX_Success && cb && cb!=(void*)&h_OptimalSettingsCallback){
+    std::lock_guard<std::mutex> lock(g_optCallbackMutex);
+    g_origOptimalSettings.store(reinterpret_cast<OptimalSettingsFn>(cb),std::memory_order_release);
+    SetVirtualPtr(p,"DLSSOptimalSettingsCallback",(void*)&h_OptimalSettingsCallback);
+    static std::atomic<bool> noted{false};
+    if(!noted.exchange(true))Log("Resolution scale: hooked DLSSOptimalSettingsCallback=%p (orig=%p)",(void*)&h_OptimalSettingsCallback,cb);
+  }
+}
+using GetParamsFn=NVSDK_NGX_Result(__cdecl*)(NVSDK_NGX_Parameter**);
+static GetParamsFn o_GetCapParams{},o_GetParams{};
+static NVSDK_NGX_Result __cdecl h_GetCapParams(NVSDK_NGX_Parameter** out){
+  const auto r=o_GetCapParams(out);
+  if(r==NGX_Success && out && *out)PatchOptimalSettings(*out);
+  return r;
+}
+static NVSDK_NGX_Result __cdecl h_GetParams(NVSDK_NGX_Parameter** out){
+  const auto r=o_GetParams(out);
+  if(r==NGX_Success && out && *out)PatchOptimalSettings(*out);
+  return r;
+}
+static void RegisterSrFeature(VkDevice device,unsigned id,NVSDK_NGX_Parameter* params,NVSDK_NGX_Handle** handle,NVSDK_NGX_Result result){
   if(result!=NGX_Success || !handle || !*handle)return;
   int flags=-1;
   if(id==1 && params && p_GetI)p_GetI(params,"DLSS.Feature.Create.Flags",&flags);
-  {std::lock_guard<std::mutex> lock(g_featureMutex);g_srFeatures.erase(*handle);if(flags>=0)g_srFeatures[*handle]={flags,++g_srGeneration};}
+  SrCreateValues values{};
+  if(flags>=0 && p_GetUI && p_GetI){
+    p_GetUI(params,"Width",&values.width);p_GetUI(params,"Height",&values.height);
+    p_GetUI(params,"OutWidth",&values.outWidth);p_GetUI(params,"OutHeight",&values.outHeight);
+    p_GetUI(params,"CreationNodeMask",&values.creationMask);p_GetUI(params,"VisibilityNodeMask",&values.visibilityMask);
+    p_GetI(params,"PerfQualityValue",&values.perfQuality);p_GetI(params,"RTXValue",&values.rtx);
+    p_GetI(params,"DLSS.Enable.Output.Subrects",&values.subrects);
+  }
+  const unsigned preset=WantedSrPreset();
+  {std::lock_guard<std::mutex> lock(g_featureMutex);g_srFeatures.erase(*handle);if(flags>=0)g_srFeatures[*handle]={flags,++g_srGeneration,*handle,values,device,preset};}
   if(flags>=0){
+    g_srPresetApplied=preset;g_srPresetActive=true;
     g_srCreateFlags.store(flags);unsigned w=0,h=0,ow=0,oh=0;
     if(p_GetUI){p_GetUI(params,"Width",&w);p_GetUI(params,"Height",&h);p_GetUI(params,"OutWidth",&ow);p_GetUI(params,"OutHeight",&oh);}
     Log("FG input pipeline v2: accepted SR handle=%p flags=0x%x render=%ux%u output=%ux%u",(void*)*handle,flags,w,h,ow,oh);
   }
 }
 static NVSDK_NGX_Result __cdecl h_NgxCreateFeature(VkCommandBuffer cmd,unsigned id,NVSDK_NGX_Parameter* params,NVSDK_NGX_Handle** handle){
+  if(!IsGpuBlocked())PrepareSrCreate(id,params);
   const auto result=o_NgxCreateFeature(cmd,id,params,handle);
-  if(!IsGpuBlocked())RegisterSrFeature(id,params,handle,result);return result;
+  if(!IsGpuBlocked())RegisterSrFeature(nullptr,id,params,handle,result);return result;
 }
-using GetProcFn=FARPROC (WINAPI*)(HMODULE,LPCSTR);
 static NVSDK_NGX_Result __cdecl h_CreateFeature1(VkDevice device,VkCommandBuffer cmd,unsigned id,NVSDK_NGX_Parameter* params,NVSDK_NGX_Handle** handle){
+  if(!IsGpuBlocked())PrepareSrCreate(id,params);
   const auto result=originalCreateFeature1(device,cmd,id,params,handle);
-  if(!IsGpuBlocked())RegisterSrFeature(id,params,handle,result);return result;
+  if(!IsGpuBlocked())RegisterSrFeature(device,id,params,handle,result);return result;
 }
-static GetProcFn g_realGetProc=nullptr;
 static FARPROC WINAPI h_EarlyNgxGetProc(HMODULE module,LPCSTR name){
+  // Zero-Win32 fast-path: skip loader-lock / GetLastError churn on all non-NGX lookups (e.g. Social Club / CRT).
+  if(!name || reinterpret_cast<uintptr_t>(name)<65536 || strncmp(name,"NVSDK_NGX_",10)!=0)
+    return g_realGetProc(module,name);
+  // The stand-in NGX core (no NVIDIA driver): the game's DLSS calls reach the same detours.
+  if(module && module==NgxStandinModule()){
+    FARPROC own=NgxStandinProc(name);if(!own)return g_realGetProc(module,name);
+    if(!strcmp(name,"NVSDK_NGX_VULKAN_EvaluateFeature") || !strcmp(name,"NVSDK_NGX_VULKAN_EvaluateFeature_C")){o_NgxEvaluate=(PFN_NgxEvaluateFeature)own;return (FARPROC)&h_NgxEvaluate;}
+    if(!strcmp(name,"NVSDK_NGX_VULKAN_CreateFeature")){o_NgxCreateFeature=(PFN_NgxCreateFeature)own;return (FARPROC)&h_NgxCreateFeature;}
+    if(!strcmp(name,"NVSDK_NGX_VULKAN_CreateFeature1")){originalCreateFeature1=(CreateFeature1)own;return (FARPROC)&h_CreateFeature1;}
+    if(!strcmp(name,"NVSDK_NGX_VULKAN_ReleaseFeature")){o_NgxRelease=(ReleaseFeature)own;g_ngxModule=module;return (FARPROC)&h_NgxRelease;}
+    return own;
+  }
   FARPROC original=g_realGetProc(module,name);
-  if(IsGpuBlocked() || !original || reinterpret_cast<uintptr_t>(name)<65536)return original;
+  if(IsGpuBlocked() || !original)return original;
+  struct EarlyLastErrorGuard {
+    DWORD err;
+    EarlyLastErrorGuard():err(GetLastError()){}
+    ~EarlyLastErrorGuard(){SetLastError(err);}
+  } lastErrorGuard;
+  {
+    static const HMODULE selfMod=[](){
+      HMODULE m{};
+      GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCWSTR>(&h_EarlyNgxGetProc),&m);
+      return m;
+    }();
+    HMODULE callerMod{};
+    if(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(_ReturnAddress()),&callerMod) && callerMod){
+      if(callerMod==selfMod || callerMod==GetModuleHandleW(L"RTX40MFGCore.dll") ||
+         callerMod==GetModuleHandleW(L"sl.common.dll") || callerMod==GetModuleHandleW(L"sl.dlss_g.dll"))
+        return original;
+    }
+  }
   bool eval=strcmp(name,"NVSDK_NGX_VULKAN_EvaluateFeature")==0;
   bool create=strcmp(name,"NVSDK_NGX_VULKAN_CreateFeature")==0;
-    bool create1=strcmp(name,"NVSDK_NGX_VULKAN_CreateFeature1")==0;
-    if(!eval && !create && !create1)return original;
-    wchar_t provider[MAX_PATH]{};GetModuleFileNameW(module,provider,MAX_PATH);
-    const wchar_t* providerBase=wcsrchr(provider,L'\\');providerBase=providerBase?providerBase+1:provider;
-    if(_wcsicmp(providerBase,L"_nvngx.dll")!=0 && _wcsicmp(providerBase,L"nvngx.dll")!=0)return original;
-    if(_wcsnicmp(providerBase,L"sl.",3)==0 || _wcsnicmp(providerBase,L"nvngx_dlssg",11)==0)return original;
+  bool create1=strcmp(name,"NVSDK_NGX_VULKAN_CreateFeature1")==0;
+  bool release=strcmp(name,"NVSDK_NGX_VULKAN_ReleaseFeature")==0;
+  bool getCap=strcmp(name,"NVSDK_NGX_VULKAN_GetCapabilityParameters")==0;
+  bool getPar=strcmp(name,"NVSDK_NGX_VULKAN_GetParameters")==0;
+  if(!eval && !create && !create1 && !release && !getCap && !getPar)return original;
+  wchar_t provider[MAX_PATH]{};GetModuleFileNameW(module,provider,MAX_PATH);
+  const wchar_t* providerBase=wcsrchr(provider,L'\\');providerBase=providerBase?providerBase+1:provider;
+  if(_wcsicmp(providerBase,L"_nvngx.dll")!=0 && _wcsicmp(providerBase,L"nvngx.dll")!=0)return original;
+  if(_wcsnicmp(providerBase,L"sl.",3)==0 || _wcsnicmp(providerBase,L"nvngx_dlssg",11)==0)return original;
+  if(getCap){if(!o_GetCapParams)o_GetCapParams=(GetParamsFn)original;return o_GetCapParams==(GetParamsFn)original?(FARPROC)&h_GetCapParams:original;}
+  if(getPar){if(!o_GetParams)o_GetParams=(GetParamsFn)original;return o_GetParams==(GetParamsFn)original?(FARPROC)&h_GetParams:original;}
   if(!p_GetVoidPointer){
     forEachNgxModule([&](HMODULE m,const wchar_t*){
       auto getter=(PFN_NgxGetVoidPointer)g_realGetProc(m,"NVSDK_NGX_Parameter_GetVoidPointer");
@@ -656,10 +1221,15 @@ static FARPROC WINAPI h_EarlyNgxGetProc(HMODULE module,LPCSTR name){
     });
   }
   if(!p_GetVoidPointer || !p_GetI)return original;
-    if(create1){
-      if(originalCreateFeature1 && originalCreateFeature1!=(CreateFeature1)original)return original;
-      originalCreateFeature1=(CreateFeature1)original;return (FARPROC)h_CreateFeature1;
-    }
+  g_ngxModule=module;
+  if(release){
+    if(o_NgxRelease && o_NgxRelease!=(ReleaseFeature)original)return original;
+    o_NgxRelease=(ReleaseFeature)original;return (FARPROC)h_NgxRelease;
+  }
+  if(create1){
+    if(originalCreateFeature1 && originalCreateFeature1!=(CreateFeature1)original)return original;
+    originalCreateFeature1=(CreateFeature1)original;return (FARPROC)h_CreateFeature1;
+  }
   if(eval){
     if(o_NgxEvaluate && o_NgxEvaluate!=(PFN_NgxEvaluateFeature)original)return original;
     o_NgxEvaluate=(PFN_NgxEvaluateFeature)original;return (FARPROC)&h_NgxEvaluate;
@@ -676,6 +1246,223 @@ bool InstallEarlyNgxHooks(){
   if(attach!=NO_ERROR){DetourTransactionAbort();return false;}
   LONG commit=DetourTransactionCommit();Log("Early NGX export routing commit=%ld",commit);return commit==NO_ERROR;
 }
+
+// ---- the game's FSR 2.1 (ffx_fsr2_api_x64.dll) ------------------------------------------
+// RDR2 loads FSR 2.1 from DLLs, so its context/dispatch calls are interceptable at the export.
+// With FSR 2 selected in the game, the dispatch supplies the same inputs the DLSS path reads
+// (depth, motion vectors, jitter, scale) and the upscale can run on the FidelityFX SDK 2.4
+// upscaler instead (FSR 4 on supported Radeon GPUs, FSR 3.1 elsewhere). Layouts mirror
+// shipping RDR2's Release FSR 2.1.2 ABI (see src/fsr2_abi.h).
+static fsr2abi::CreateFn o_Fsr2Create{};
+static fsr2abi::DispatchFn o_Fsr2Dispatch{};
+static fsr2abi::DestroyFn o_Fsr2Destroy{};
+struct Fsr2Context {uint32_t flags=0,maxW=0,maxH=0,displayW=0,displayH=0;VkDevice device{};};
+static std::mutex g_fsr2Mutex;
+static std::unordered_map<const void*,Fsr2Context> g_fsr2Contexts;
+PFN_vkGetDeviceProcAddr NativeDeviceProcAddr();
+static int Fsr2NgxFlags(uint32_t f){
+  int flags=0;
+  if(f&fsr2abi::kHDR)flags|=kNgxFlagIsHDR;
+  if(!(f&fsr2abi::kDisplayResMV))flags|=kNgxFlagMVLowRes;
+  if(f&fsr2abi::kMVJitter)flags|=kNgxFlagMVJittered;
+  if(f&fsr2abi::kDepthInverted)flags|=kNgxFlagDepthInverted;
+  if(f&fsr2abi::kAutoExposure)flags|=kNgxFlagAutoExposure;
+  return flags;
+}
+static uint32_t FfxState(uint32_t fsr2State){
+  uint32_t s=0;
+  if(fsr2State&fsr2abi::kStateUAV)s|=1u<<1;          // FFX_API_RESOURCE_STATE_UNORDERED_ACCESS
+  if(fsr2State&fsr2abi::kStateComputeRead)s|=1u<<2;  // FFX_API_RESOURCE_STATE_COMPUTE_READ
+  if(fsr2State&fsr2abi::kStateCopySrc)s|=1u<<4;      // FFX_API_RESOURCE_STATE_COPY_SRC
+  if(fsr2State&fsr2abi::kStateCopyDst)s|=1u<<5;      // FFX_API_RESOURCE_STATE_COPY_DEST
+  return s?s:(1u<<2);
+}
+// False only for a provided image whose creation info is unknown (it cannot be described).
+static bool Fsr2Image(const fsr2abi::Resource& r,FfxUpscaleImage& out){
+  out=FfxUpscaleImage{};
+  if(!r.resource)return true;
+  ImageState info{};
+  if(!FindImageInfo((VkImage)r.resource,info))return false;
+  out.image=(VkImage)r.resource;out.format=info.format;out.usage=info.usage;
+  out.width=info.width;out.height=info.height;out.state=FfxState(r.state);
+  return true;
+}
+static void LogFsr2Resource(const char* label,const fsr2abi::Resource& r){
+  ImageState info{};const bool known=r.resource && FindImageInfo((VkImage)r.resource,info);
+  Log("FSR2 %s: image=%p view=%p state=0x%x desc=%ux%u fmt=%u tracked=%d vkfmt=%d %ux%u usage=0x%x",label,r.resource,(void*)(uintptr_t)r.descriptorData,r.state,r.width,r.height,r.format,known,(int)info.format,info.width,info.height,info.usage);
+}
+static void ReadFsr2Inputs(VkCommandBuffer,const fsr2abi::DispatchDesc& d,const Fsr2Context& ctx,FrameInputs& input){
+  input=FrameInputs{};input.featureFlags=Fsr2NgxFlags(ctx.flags);
+  const bool requireView=Cfg().provider==FGProvider::DLSSG;
+  auto image=[&](const fsr2abi::Resource& r,VkImage& img,VkImageView& view,VkFormat& fmt,uint32_t& w,uint32_t& h,VkImageAspectFlags& aspect,bool depth)->bool{
+    ImageState info{};
+    if(!r.resource || (requireView && !r.descriptorData) || !FindImageInfo((VkImage)r.resource,info) || info.format==VK_FORMAT_UNDEFINED)return false;
+    img=(VkImage)r.resource;view=(VkImageView)(uintptr_t)r.descriptorData;fmt=info.format;
+    w=info.width;h=info.height;aspect=depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT;
+    return ValidExtent(w,h);
+  };
+  const bool depthOk=image(d.depth,input.depthImage,input.depthView,input.depthFormat,input.depthW,input.depthH,input.depthAspect,true);
+  const bool mvecOk=image(d.motionVectors,input.mvecImage,input.mvecView,input.mvecFormat,input.mvecW,input.mvecH,input.mvecAspect,false);
+  input.renderW=d.renderSize.width?d.renderSize.width:input.depthW;
+  input.renderH=d.renderSize.height?d.renderSize.height:input.depthH;
+  const bool lowRes=(input.featureFlags&kNgxFlagMVLowRes)!=0;
+  input.activeMvW=lowRes?input.renderW:input.mvecW;input.activeMvH=lowRes?input.renderH:input.mvecH;
+  const bool rectsOk=depthOk && mvecOk && input.renderW<=input.depthW && input.renderH<=input.depthH &&
+      input.activeMvW<=input.mvecW && input.activeMvH<=input.mvecH;
+  input.jitterX=d.jitterOffset.x;input.jitterY=d.jitterOffset.y;
+  input.mvScaleX=d.motionVectorScale.x;input.mvScaleY=d.motionVectorScale.y;
+  input.reset=d.reset?1u:0u;
+  const bool scalarsOk=ValidScalars(input.jitterX,input.jitterY,input.mvScaleX,input.mvScaleY);
+  if(!rectsOk || !scalarsOk){
+    char detail[256];snprintf(detail,sizeof(detail),"FSR2 rejected: depth=%d mvec=%d rects=%d scalars=%d jitter=%f/%f scale=%f/%f",depthOk,mvecOk,rectsOk,scalarsOk,input.jitterX,input.jitterY,input.mvScaleX,input.mvScaleY);
+    InputError(RuntimeErrors::Code::InputInvalid,detail);return;
+  }
+  InputRecovered(RuntimeErrors::Code::InputInvalid);
+  input.valid=true;
+  if(!g_logFirstInputs){g_logFirstInputs=true;
+    Log("FSR2 inputs first valid: depth %ux%u fmt=%d, mvec %ux%u fmt=%d, render %ux%u jitter=(%.4f,%.4f) mvScale=(%.1f,%.1f) flags=0x%x camera near=%.3f far=%.1f fovY=%.4f",
+        input.depthW,input.depthH,(int)input.depthFormat,input.mvecW,input.mvecH,(int)input.mvecFormat,input.renderW,input.renderH,
+        input.jitterX,input.jitterY,input.mvScaleX,input.mvScaleY,ctx.flags,d.cameraNear,d.cameraFar,d.cameraFovAngleVertical);}
+}
+static int32_t __cdecl h_Fsr2Create(void* context,const fsr2abi::ContextDesc* desc){
+  const int32_t result=o_Fsr2Create(context,desc);
+  if(result==0 && desc){
+    Fsr2Context c{desc->flags,desc->maxRenderSize.width,desc->maxRenderSize.height,desc->displaySize.width,desc->displaySize.height,(VkDevice)desc->device};
+    {std::lock_guard<std::mutex> lock(g_fsr2Mutex);g_fsr2Contexts[context]=c;}
+    g_srCreateFlags.store(Fsr2NgxFlags(c.flags));
+    Log("Game FSR 2 context %p: flags=0x%x render<=%ux%u output=%ux%u device=%p",context,c.flags,c.maxW,c.maxH,c.displayW,c.displayH,(void*)c.device);
+  }else Log("Game FSR 2 context creation result=%d",result);
+  return result;
+}
+static int32_t __cdecl h_Fsr2Destroy(void* context){
+  FfxUpscaleRelease(context);
+  {std::lock_guard<std::mutex> lock(g_fsr2Mutex);g_fsr2Contexts.erase(context);}
+  Log("Game FSR 2 context %p destroyed",context);
+  return o_Fsr2Destroy(context);
+}
+static thread_local bool g_inFsr2=false;
+static int32_t __cdecl h_Fsr2Dispatch(void* context,const fsr2abi::DispatchDesc* d){
+  if(!d || g_inFsr2)return o_Fsr2Dispatch(context,d);
+  Fsr2Context ctx{};bool known=false;
+  {std::lock_guard<std::mutex> lock(g_fsr2Mutex);auto i=g_fsr2Contexts.find(context);if(i!=g_fsr2Contexts.end()){ctx=i->second;known=true;}}
+  if(!known)return o_Fsr2Dispatch(context,d);
+  g_inFsr2=true;
+  VkCommandBuffer cmd=(VkCommandBuffer)d->commandList;
+  static unsigned logged=0;
+  if(logged<2){++logged;
+    Log("FSR2 dispatch %u: cmd=%p render=%ux%u jitter=(%.4f,%.4f) mvScale=(%.2f,%.2f) sharpen=%d/%.2f dt=%.2f preExposure=%.3f reset=%d near=%.3f far=%.1f fovY=%.4f",logged,(void*)cmd,d->renderSize.width,d->renderSize.height,d->jitterOffset.x,d->jitterOffset.y,d->motionVectorScale.x,d->motionVectorScale.y,(int)d->enableSharpening,d->sharpness,d->frameTimeDelta,d->preExposure,(int)d->reset,d->cameraNear,d->cameraFar,d->cameraFovAngleVertical);
+    LogFsr2Resource("color",d->color);LogFsr2Resource("depth",d->depth);LogFsr2Resource("motion",d->motionVectors);
+    LogFsr2Resource("exposure",d->exposure);LogFsr2Resource("reactive",d->reactive);LogFsr2Resource("composition",d->transparencyAndComposition);LogFsr2Resource("output",d->output);
+  }
+  static unsigned jitterLogs=0;
+  if(jitterLogs<16){++jitterLogs;Log("FSR2 jitter[%u]=(%.4f,%.4f)",jitterLogs,d->jitterOffset.x,d->jitterOffset.y);}
+  // Frame generation capture, the same contract as the DLSS-SR evaluate.
+  const bool capture=!IsGpuBlocked() && cmd;
+  std::unique_lock<std::mutex> srLock(g_srMutex,std::defer_lock);
+  FrameInputs input{};PreparedFrame prepared{};
+  if(capture){
+    extern std::atomic<uint32_t> g_wdEvals;g_wdEvals.fetch_add(1);
+    srLock.lock();
+    ReadFsr2Inputs(cmd,*d,ctx,input);
+    if(input.valid){if(!PrepareFrameData(cmd,input,prepared))CommitRdrCamera(false);}
+    else InvalidateRdrCameraHistory();
+  }
+  // Upscale: the FidelityFX SDK upscaler, or the game's FSR 2 when it is off or unavailable.
+  bool replaced=false;
+  if(Cfg().fsrUpscaler!=FSRUpscaler::Game && cmd && ctx.device){
+    FfxUpscaleSetup setup{};
+    setup.device=ctx.device;setup.physical=gPhysicalDevice;setup.getDeviceProc=NativeDeviceProcAddr();
+    setup.flags=ctx.flags&0x7Fu;setup.maxRenderW=ctx.maxW;setup.maxRenderH=ctx.maxH;setup.displayW=ctx.displayW;setup.displayH=ctx.displayH;
+    FfxUpscaleCall call{};call.cmd=cmd;
+    const bool described=Fsr2Image(d->color,call.color) && Fsr2Image(d->depth,call.depth) && Fsr2Image(d->motionVectors,call.motion) &&
+        Fsr2Image(d->exposure,call.exposure) && Fsr2Image(d->reactive,call.reactive) &&
+        Fsr2Image(d->transparencyAndComposition,call.composition) && Fsr2Image(d->output,call.output);
+    if(described && setup.physical && setup.getDeviceProc && call.color.image && call.depth.image && call.motion.image && call.output.image){
+      call.jitterX=d->jitterOffset.x;call.jitterY=d->jitterOffset.y;
+      call.mvScaleX=d->motionVectorScale.x;call.mvScaleY=d->motionVectorScale.y;
+      call.renderW=d->renderSize.width;call.renderH=d->renderSize.height;
+      call.sharpen=d->enableSharpening;call.sharpness=d->sharpness;
+      call.frameTimeMs=d->frameTimeDelta;call.preExposure=d->preExposure;call.reset=d->reset;
+      call.cameraNear=d->cameraNear;call.cameraFar=d->cameraFar;call.fovY=d->cameraFovAngleVertical;
+      replaced=FfxUpscaleDispatch(context,setup,call,Cfg().fsrUpscaler==FSRUpscaler::FSR3);
+    }else{static bool noted=false;if(!noted){noted=true;Log("FFX upscaler: game FSR 2 inputs not fully described (described=%d physical=%p gdpa=%p); game FSR 2 kept",described,(void*)setup.physical,(void*)setup.getDeviceProc);}}
+  }
+  const int32_t result=replaced?0:o_Fsr2Dispatch(context,d);
+  if(capture){
+    dlssActivity.Completed(GetTickCount64(),result==0 && input.valid);
+    if(Cfg().provider==FGProvider::DLSSG)CommitFrameData(cmd,prepared,result==0);
+    if(IsDX12Bridge(Cfg().provider)){const bool accepted=prepared.ready && result==0;XessEvalResult(cmd,accepted);CommitRdrCamera(accepted);}
+    if(IsNativeFsr(Cfg().provider) || IsNativeAnr(Cfg().provider)){const bool accepted=prepared.ready && result==0;if(accepted)g_evalSeen.store(true);CommitRdrCamera(accepted);}
+    if(result==0 && input.valid && d->output.resource && d->output.descriptorData){
+      ImageState out{};
+      if(FindImageInfo((VkImage)d->output.resource,out))
+        TagHUDLessColor(prepared.ready?prepared.index:0,cmd,(VkImage)d->output.resource,(VkImageView)(uintptr_t)d->output.descriptorData,out.format,out.width,out.height);
+    }
+  }
+  g_inFsr2=false;
+  return result;
+}
+using Fsr2RatioFn=float(__cdecl*)(int);
+using Fsr2ResFn=int32_t(__cdecl*)(uint32_t*,uint32_t*,uint32_t,uint32_t,int);
+static Fsr2RatioFn o_Fsr2Ratio{};
+static Fsr2ResFn o_Fsr2Res{};
+static float __cdecl h_Fsr2Ratio(int qualityMode){
+  const auto mode=ClampUpscaleScaleMode(LiveResolutionScale());
+  if(mode!=UpscaleScaleMode::GameDefault)return UpscaleFsrRatio(mode);
+  return o_Fsr2Ratio(qualityMode);
+}
+static int32_t __cdecl h_Fsr2Res(uint32_t* rw,uint32_t* rh,uint32_t dw,uint32_t dh,int qualityMode){
+  const auto mode=ClampUpscaleScaleMode(LiveResolutionScale());
+  if(mode!=UpscaleScaleMode::GameDefault && rw && rh && dw && dh){
+    ComputeScaledDimensions(dw,dh,mode,*rw,*rh);
+    static std::atomic<int> logs{0};
+    if(logs.fetch_add(1)<6)Log("Resolution scale (Game FSR 2): mode=%d display=%ux%u -> render=%ux%u",(int)mode,dw,dh,*rw,*rh);
+    return 0;
+  }
+  return o_Fsr2Res(rw,rh,dw,dh,qualityMode);
+}
+static std::atomic<bool> g_fsr2Hooked{false};
+static void AttachFsr2(HMODULE module){
+  if(!module || g_fsr2Hooked.exchange(true))return;
+  auto resolve=g_realGetProc?g_realGetProc:&GetProcAddress;
+  o_Fsr2Create=(fsr2abi::CreateFn)resolve(module,"ffxFsr2ContextCreate");
+  o_Fsr2Dispatch=(fsr2abi::DispatchFn)resolve(module,"ffxFsr2ContextDispatch");
+  o_Fsr2Destroy=(fsr2abi::DestroyFn)resolve(module,"ffxFsr2ContextDestroy");
+  o_Fsr2Ratio=(Fsr2RatioFn)resolve(module,"ffxFsr2GetUpscaleRatioFromQualityMode");
+  o_Fsr2Res=(Fsr2ResFn)resolve(module,"ffxFsr2GetRenderResolutionFromQualityMode");
+  if(!o_Fsr2Create || !o_Fsr2Dispatch || !o_Fsr2Destroy){Log("Game FSR 2 exports missing; FSR 2 left untouched");return;}
+  if(DetourTransactionBegin()!=NO_ERROR)return;
+  DetourUpdateThread(GetCurrentThread());
+  DetourAttach(&(PVOID&)o_Fsr2Create,(PVOID)h_Fsr2Create);
+  DetourAttach(&(PVOID&)o_Fsr2Dispatch,(PVOID)h_Fsr2Dispatch);
+  DetourAttach(&(PVOID&)o_Fsr2Destroy,(PVOID)h_Fsr2Destroy);
+  if(o_Fsr2Ratio)DetourAttach(&(PVOID&)o_Fsr2Ratio,(PVOID)h_Fsr2Ratio);
+  if(o_Fsr2Res)DetourAttach(&(PVOID&)o_Fsr2Res,(PVOID)h_Fsr2Res);
+  const LONG commit=DetourTransactionCommit();
+  Log("Game FSR 2 hooks: commit=%ld",commit);
+}
+// ntdll loader notification (documented in MSDN: LdrRegisterDllNotification).
+struct DllUnicode {USHORT Length,MaximumLength;PWSTR Buffer;};
+struct DllNotificationLoaded {ULONG Flags;const DllUnicode* FullDllName;const DllUnicode* BaseDllName;PVOID DllBase;ULONG SizeOfImage;};
+using DllNotificationFn=VOID(CALLBACK*)(ULONG,const DllNotificationLoaded*,PVOID);
+using LdrRegisterFn=LONG(NTAPI*)(ULONG,DllNotificationFn,PVOID,PVOID*);
+static VOID CALLBACK Fsr2DllNotification(ULONG reason,const DllNotificationLoaded* data,PVOID){
+  if(reason!=1 || !data || !data->BaseDllName || !data->BaseDllName->Buffer)return;   // 1 = loaded
+  const auto* name=data->BaseDllName;
+  if(name->Length/sizeof(wchar_t)==20 && _wcsnicmp(name->Buffer,L"ffx_fsr2_api_x64.dll",20)==0){
+    const DWORD savedErr=GetLastError();
+    AttachFsr2((HMODULE)data->DllBase);
+    SetLastError(savedErr);
+  }
+}
+bool InstallFsr2Hooks(){
+  if(HMODULE loaded=GetModuleHandleW(L"ffx_fsr2_api_x64.dll")){AttachFsr2(loaded);return true;}
+  auto reg=(LdrRegisterFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"LdrRegisterDllNotification");
+  static PVOID cookie{};
+  const bool ok=reg && reg(0,Fsr2DllNotification,nullptr,&cookie)==0;
+  Log("Game FSR 2: waiting for ffx_fsr2_api_x64.dll (notification %s)",ok?"registered":"failed");
+  return ok;
+}
 NativeInputReset ResetNativeFGInputs(unsigned preset){
   // Lock order matches the SR producer: SR -> frame queue -> association.
   // Never block presentation waiting for a worker to finish recording.
@@ -686,6 +1473,7 @@ NativeInputReset ResetNativeFGInputs(unsigned preset){
   const bool reset=RestartNativeFGResources(preset);
   for(auto& slot:g_q)if(slot.index)CancelRenderReprojection(slot.index);
   {std::lock_guard<std::mutex> association(g_associationMutex);g_association=FrameAssociation{};}
+  NativeHudReset();
   for(auto& slot:g_q)slot=FrameSlot{};
   g_qHead=g_qCount=0;g_loadingPresent=FrameSlot{};
   g_presentIndex=0;g_presentHasInputs=g_presentQueued=g_presentReady=false;
@@ -709,6 +1497,7 @@ void NgxProbeTick(){
   o_NgxEvaluate=(PFN_NgxEvaluateFeature)resolve(found,"NVSDK_NGX_VULKAN_EvaluateFeature");
   o_NgxCreateFeature=(PFN_NgxCreateFeature)resolve(found,"NVSDK_NGX_VULKAN_CreateFeature");
   originalCreateFeature1=(CreateFeature1)resolve(found,"NVSDK_NGX_VULKAN_CreateFeature1");
+  o_NgxRelease=(ReleaseFeature)resolve(found,"NVSDK_NGX_VULKAN_ReleaseFeature");
   if(o_NgxEvaluate==h_NgxEvaluate || o_NgxCreateFeature==h_NgxCreateFeature)return;
   // param getters can live in a different module - probe independently
   forEachNgxModule([&](HMODULE m, const wchar_t*){
@@ -720,10 +1509,18 @@ void NgxProbeTick(){
     p_GetI=(PFN_NgxGetI)resolve(m,"NVSDK_NGX_Parameter_GetI");
     return true; });
   if(!p_GetVoidPointer || !p_GetF || !p_GetI || !p_GetUI)return;
+  if(GetModuleHandleW(L"RTX40MFGCore.dll") && g_realGetProc){
+    g_hooked=true;
+    Log("NGX hooks: preserved RTX40MFGCore entry detours on %S via early GetProcAddress routing (eval=%p create=%p getters=%p/%p/%p)",
+        foundName?foundName:L"?",(void*)o_NgxEvaluate,(void*)o_NgxCreateFeature,
+        (void*)p_GetVoidPointer,(void*)p_GetF,(void*)p_GetUI);
+    return;
+  }
   DetourTransactionBegin(); DetourUpdateThread(GetCurrentThread());
   DetourAttach(&(PVOID&)o_NgxEvaluate,(PVOID)h_NgxEvaluate);
   if(o_NgxCreateFeature) DetourAttach(&(PVOID&)o_NgxCreateFeature,(PVOID)h_NgxCreateFeature);
   if(originalCreateFeature1)DetourAttach(&(PVOID&)originalCreateFeature1,(PVOID)h_CreateFeature1);
+  if(o_NgxRelease)DetourAttach(&(PVOID&)o_NgxRelease,(PVOID)h_NgxRelease);
   LONG rc=DetourTransactionCommit();
   g_hooked=(rc==NO_ERROR);
   Log("NGX hooks: module=%S commit=%ld eval=%p create=%p getters=%p/%p/%p",
@@ -736,8 +1533,8 @@ void NgxProbeTick(){
 // ePresentStart into latency.markerPresentFrame, which is how DLSS-G finds this frame's
 // tags+constants (guide 8.0: "markers ePresentStart/ePresentEnd must provide correct frame
 // index so that it can be matched" to the constants).
-void ForgetFGCommand(VkCommandBuffer cmd){if(IsDX12Bridge(Cfg().provider))XessForget(cmd);NativeHudForget(cmd);InputCaptureForget(cmd);RenderReprojectionForget(cmd);std::lock_guard<std::mutex> lock(g_associationMutex);g_association.Forget((uint64_t)(uintptr_t)cmd);}
-void ExecuteFGCommands(VkCommandBuffer cmd,uint32_t n,const VkCommandBuffer* secondary){if(IsDX12Bridge(Cfg().provider))XessExecute(cmd,n,secondary);NativeHudExecute(cmd,n,secondary);InputCaptureExecuted(cmd,n,secondary);RenderReprojectionExecuted(cmd,n,secondary);std::vector<uint64_t> children;for(uint32_t i=0;i<n;++i)children.push_back((uint64_t)(uintptr_t)secondary[i]);std::lock_guard<std::mutex> lock(g_associationMutex);g_association.Execute((uint64_t)(uintptr_t)cmd,children);}
+void ForgetFGCommand(VkCommandBuffer cmd){if(IsDX12Bridge(Cfg().provider))XessForget(cmd);if(IsNativeAnr(Cfg().provider))AnrForgetCommand(cmd);if(UsesNativeLoader(Cfg().provider))HudCaptureForgetCommand(cmd);NativeHudForget(cmd);InputCaptureForget(cmd);RenderReprojectionForget(cmd);std::lock_guard<std::mutex> lock(g_associationMutex);g_association.Forget((uint64_t)(uintptr_t)cmd);}
+void ExecuteFGCommands(VkCommandBuffer cmd,uint32_t n,const VkCommandBuffer* secondary){if(IsDX12Bridge(Cfg().provider))XessExecute(cmd,n,secondary);if(IsNativeAnr(Cfg().provider))AnrExecuteCommands(cmd,n,secondary);if(UsesNativeLoader(Cfg().provider))HudCaptureExecuted(cmd,n,secondary);NativeHudExecute(cmd,n,secondary);InputCaptureExecuted(cmd,n,secondary);RenderReprojectionExecuted(cmd,n,secondary);std::vector<uint64_t> children;for(uint32_t i=0;i<n;++i)children.push_back((uint64_t)(uintptr_t)secondary[i]);std::lock_guard<std::mutex> lock(g_associationMutex);g_association.Execute((uint64_t)(uintptr_t)cmd,children);}
 void RecordFGSubmission(VkQueue queue,uint32_t count,const VkSubmitInfo* submits){
  if(!submits || Cfg().provider!=FGProvider::DLSSG)return;
  std::lock_guard<std::mutex> lock(g_associationMutex);
@@ -748,6 +1545,7 @@ void RecordFGSubmission(VkQueue queue,uint32_t count,const VkSubmitInfo* submits
   for(uint32_t j=0;j<s.waitSemaphoreCount;++j){if(timeline && j<timeline->waitSemaphoreValueCount && timeline->pWaitSemaphoreValues[j]!=0)continue;waits.push_back((uint64_t)(uintptr_t)s.pWaitSemaphores[j]);}
   for(uint32_t j=0;j<s.signalSemaphoreCount;++j){if(timeline && j<timeline->signalSemaphoreValueCount && timeline->pSignalSemaphoreValues[j]!=0)continue;signals.push_back((uint64_t)(uintptr_t)s.pSignalSemaphores[j]);}
   const auto token=g_association.Submit((uint64_t)(uintptr_t)queue,commands,waits,signals);
+  if(FrameProbeEnabled())FrameProbeSubmitted(s.commandBufferCount,s.pCommandBuffers,token);
   NativeHudSubmit(s.commandBufferCount,s.pCommandBuffers,token);
  }
 }
@@ -762,8 +1560,9 @@ void RecordFGSubmission2(VkQueue queue,uint32_t count,const VkSubmitInfo2* submi
   for(uint32_t j=0;j<s.commandBufferInfoCount;++j)NativeHudSubmit(1,&s.pCommandBufferInfos[j].commandBuffer,token);
  }
 }
-bool PresentMarkersBegin(const VkPresentInfoKHR* present){
+bool PresentMarkersBegin(const VkPresentInfoKHR* present,bool generationActive){
   g_presentReady=false;
+  g_presentMarkersSent=false;
   g_presentDecision=FrameHistory::Decision{};
   g_presentIndex=0;g_presentHasInputs=false;g_presentQueued=false;g_loadingPresent=FrameSlot{};
   uint32_t submittedFrame=0;
@@ -773,8 +1572,13 @@ bool PresentMarkersBegin(const VkPresentInfoKHR* present){
   if(!fns.pclSetMarker) return false;
   std::lock_guard<std::mutex> lk(g_qMutex);
   static unsigned associated=0,corrected=0,unavailable=0;
+  for(uint32_t i=0;i<g_qCount;){
+    const auto& old=g_q[(g_qHead+i)%kQCap];
+    if(old.index<=g_lastMarkerIndex && !old.recording && !old.presenting)QRemove(old.index);
+    else ++i;
+  }
   FrameSlot* exact=submittedFrame?QFind(submittedFrame):nullptr;
-  if(exact && exact->submitted && !exact->presenting){
+  if(exact && exact->index>g_lastMarkerIndex && exact->submitted && !exact->presenting){
     ++associated;
     if(QFront()!=exact){
       ++corrected;
@@ -789,21 +1593,34 @@ bool PresentMarkersBegin(const VkPresentInfoKHR* present){
       exact=QFind(submittedFrame);
       g_history.Invalidate(FrameHistory::Association);
     }
-  }else ++unavailable;
+  }else{
+    ++unavailable;
+    if(DebugLoggingEnabled() && g_evalSeen.load()){
+      static unsigned noChain=0,noSlot=0,notSubmitted=0,presenting=0;
+      const char* why=!submittedFrame?"no-chain":!exact?"no-slot":!exact->submitted?"not-submitted":"presenting";
+      unsigned& n=!submittedFrame?noChain:!exact?noSlot:!exact->submitted?notSubmitted:presenting;
+      if(++n<=10 || n%100==0)Log("FG present without inputs: reason=%s count=%u submitted=%u queued=%u front=%u lastPresented=%u recording=%d",why,n,submittedFrame,g_qCount,QFront()?QFront()->index:0,g_history.Last(),exact?(int)exact->recording:-1);
+    }
+  }
   if(DebugLoggingEnabled() && (associated+unavailable)%300==0)Log("FG frame association: directMatches=%u corrected=%u unavailable=%u",associated,corrected,unavailable);
-  FrameSlot* f=exact && exact->submitted && !exact->recording && !exact->presenting?exact:nullptr;
+  FrameSlot* f=exact && exact->index>g_lastMarkerIndex && exact->submitted && !exact->recording && !exact->presenting?exact:nullptr;
   g_presentHasInputs=f!=nullptr;
   if(!g_presentHasInputs)g_history.Invalidate(FrameHistory::Missing);
   g_presentQueued=g_presentHasInputs;
   // Consume an unused placeholder during loading, otherwise its Streamline
   // token would remain in the queue until the provider recycled the handle.
-  if(!f && QFront() && !QFront()->recording && !QFront()->submitted && !QFront()->presenting){f=QFront();g_presentQueued=true;}
+  if(!f && QFront() && QFront()->index>g_lastMarkerIndex && !QFront()->recording && !QFront()->submitted && !QFront()->presenting){f=QFront();g_presentQueued=true;}
   if(!f){
     if(!NewFrameSlot(g_loadingPresent))return false;
     f=&g_loadingPresent;
   }
   g_presentIndex=f->index;f->presenting=true;
-  if(!TokenMatches(*f))return false;
+  if(!TokenMatches(*f)){
+    f->presenting=false;
+    g_presentHasInputs=false;g_presentQueued=false;
+    if(!NewFrameSlot(g_loadingPresent))return false;
+    f=&g_loadingPresent;f->presenting=true;g_presentIndex=f->index;
+  }
   bool ready=g_presentHasInputs;
   if(f->submitted && !ready){
     static unsigned mismatches=0;
@@ -816,14 +1633,17 @@ bool PresentMarkersBegin(const VkPresentInfoKHR* present){
     if(ready){
       renderConstants=f->constants;
       ResolveFrameCamera(f->index,renderConstants);
-      if(Cfg().cameraSource==CameraSource::Derived || Cfg().cameraAudit){
+      if(Cfg().cameraSource==CameraSource::Derived || g_lowFpsCameraActive.load(std::memory_order_relaxed)){ApplyLatestCameraMotion(f->index,renderConstants);SetDerivedFrameResult(f->index,true);}
+      else if(Cfg().cameraAudit){
         const auto unchanged=renderConstants;
         const bool fit=ResolveRenderReprojection(f->index,renderConstants,Cfg().cameraSource!=CameraSource::Derived);
         if(Cfg().cameraSource==CameraSource::Derived){if(!fit)renderConstants=unchanged;SetDerivedFrameResult(f->index,fit);}else renderConstants=unchanged;
       }
-      // Apply present-time corrections to THIS frame before publishing its
-      // constants. An evaluation-time flag alone arrives one frame too late.
-      if(g_presentDecision.Reset())renderConstants.reset=sl::Boolean::eTrue;
+      // Seed the first frame of an enable/resume even if Off-mode presents
+      // already consumed FrameHistory's pending reset. Do not reset every slow
+      // frame: duration alone does not invalidate a continuous input history.
+      // Real game/quality resets, missing inputs and token gaps are preserved.
+      if(g_presentDecision.Reset() || !generationActive)renderConstants.reset=sl::Boolean::eTrue;
       InputRecovered(RuntimeErrors::Code::FrameIndex);
     }else{
       char detail[240];snprintf(detail,sizeof(detail),"submitted=%u slot=%u SDK=%u tags=%u constants=%u lastPresented=%u; frame rejected",submittedFrame,f->index,(uint32_t)*f->tok,f->taggedIndex,f->constantsIndex,g_history.Last());
@@ -843,18 +1663,38 @@ bool PresentMarkersBegin(const VkPresentInfoKHR* present){
       const bool logReset=reset && (++resetLogs<=10 || resetLogs%300==0);
       if(DebugLoggingEnabled() && (logFrame || logReset))Log("FG frame contract: submitted=%u SDK=%u tags=%u constants=%u markers=%u swapchain=%p image=%u reset=%d reasons=0x%x previous=%u setConstants=%d",submittedFrame,(uint32_t)*f->tok,f->taggedIndex,f->constantsIndex,f->index,present && present->swapchainCount && present->pSwapchains?(void*)present->pSwapchains[0]:nullptr,present && present->swapchainCount && present->pImageIndices?present->pImageIndices[0]:UINT32_MAX,reset,g_presentDecision.reasons,g_history.Last(),(int)result);
     }
-    // Readiness is returned to the single gate owner. A transient fit failure
-    // must not bypass its grace period and cause an immediate OFF/ON cycle.
+    // Readiness controls interpolation only. Reflex presentation accounting
+    // below stays complete even if these exact inputs are unavailable.
   }
-  NativeHudTag(present,*f->tok,ready?f->index:0);
-  SimStart(*f); MidMarkers(*f);              // keep the ladder complete and ordered
+  if(FrameProbeEnabled())FrameProbeTick(f->index);
+  NativeHudTag(present,*f->tok,ready?f->index:0,generationActive);
+  // Reflex describes presentation, not interpolation. Even without SR inputs
+  // this valid placeholder token must be published before the real present.
+  // Otherwise SL advances its present counter while markerPresentFrame stays
+  // on the previous frame (e.g. 7107 != 7108 at the observed cutscene boundary).
+  SimStart(*f); MidMarkers(*f);
   fns.pclSetMarker(sl::PCLMarker::eRenderSubmitEnd,*f->tok);
-  fns.pclSetMarker(sl::PCLMarker::ePresentStart,*f->tok);   // -> latency.markerPresentFrame = this frame
+  fns.pclSetMarker(sl::PCLMarker::ePresentStart,*f->tok);
+  g_presentMarkersSent=true;g_lastMarkerIndex=f->index;
+
   static bool tidChecked=false;
   if(!tidChecked && g_evalTid.load()){ tidChecked=true;
     uint32_t p=(uint32_t)GetCurrentThreadId(), e=g_evalTid.load();
     Log("threads: present tid=%lu, DLSS-SR eval tid=%lu%s", (unsigned long)p, (unsigned long)e,
         p==e ? " (same thread)" : " (DIFFERENT threads - token hand-off is cross-thread)"); }
+#if defined(FGVK_FPS_TRACE)
+  static ULONGLONG traceAt=0;static unsigned traceReady=0,traceMissing=0,traceResets=0;
+  if(ready)++traceReady;else ++traceMissing;
+  if(ready && g_presentDecision.Reset())++traceResets;
+  const auto traceTick=GetTickCount64();
+  if(traceTick>=traceAt){
+    traceAt=traceTick+1000;
+    Log("INPUT-TRACE marker=%u submitted=%u selected=%u ready=%u missing=%u historyResets=%u reasons=0x%x queued=%u ageMs=%llu",
+        g_lastMarkerIndex,submittedFrame,g_presentIndex,traceReady,traceMissing,traceResets,g_presentDecision.reasons,g_qCount,
+        (unsigned long long)DLSSInputAgeMs());
+    traceReady=traceMissing=traceResets=0;
+  }
+#endif
   g_presentReady=ready;
   return ready;
 }
@@ -864,16 +1704,21 @@ void PresentMarkersEnd(VkResult result){
   { std::lock_guard<std::mutex> lk(g_qMutex);
     FrameSlot* presented=g_presentQueued?QFind(g_presentIndex):&g_loadingPresent;
     if(FrameSlot* f = presented){
-      if(fns.pclSetMarker && f->tok && TokenMatches(*f)) fns.pclSetMarker(sl::PCLMarker::ePresentEnd,*f->tok);   // AFTER the real present
+      if(g_presentMarkersSent && fns.pclSetMarker && f->tok && TokenMatches(*f)) fns.pclSetMarker(sl::PCLMarker::ePresentEnd,*f->tok);   // AFTER the real present
       if(g_presentHasInputs){
         g_history.Complete(g_presentDecision,g_presentReady,result==VK_SUCCESS || result==VK_SUBOPTIMAL_KHR);
         CommitRenderReprojection(f->index,g_presentReady && (result==VK_SUCCESS || result==VK_SUBOPTIMAL_KHR));
         CommitFrameCamera(f->index,g_presentReady && (result==VK_SUCCESS || result==VK_SUBOPTIMAL_KHR));
-        {std::lock_guard<std::mutex> lock(g_associationMutex);g_association.Retire(f->index);}
       }
+      // Retire marker-only presents too. Late GPU submissions carrying a
+      // pre-cutscene token cannot be reused as a newer frame after resume.
+      if(g_presentMarkersSent){std::lock_guard<std::mutex> lock(g_associationMutex);g_association.Retire(g_lastMarkerIndex);}
       if(g_presentQueued)QRemove(f->index);
     }
-    g_presentIndex=0;g_presentHasInputs=false;g_presentQueued=false;
+    g_presentIndex=0;g_presentHasInputs=false;g_presentQueued=false;g_presentMarkersSent=false; }
+  const bool useReflexSleep = kReflexSleep && fns.reflexSleep;
+  if(!useReflexSleep) ApplyFPSCap();
+  { std::lock_guard<std::mutex> lk(g_qMutex);
     // Next frame: reuse the slot a pipelined eval already opened, else open it here.
     FrameSlot* n = QFront(); if(!n) n = QPushNew();
     if(n)nextIndex=n->index; }
@@ -882,13 +1727,13 @@ void PresentMarkersEnd(VkResult result){
   // until the SDK has consumed it; otherwise loading can recycle its handle.
   {std::lock_guard<std::mutex> lk(g_qMutex);
     if(FrameSlot* s=QFind(nextIndex);s && TokenMatches(*s)){
-      if(kReflexSleep && fns.reflexSleep){ApplyNativeFrameBudget();double t0=NowMs();fns.reflexSleep(*s->tok);double d=NowMs()-t0;if(d>g_maxSleepMs)g_maxSleepMs=d;}
+      if(useReflexSleep){ApplyNativeFrameBudget();double t0=NowMs();fns.reflexSleep(*s->tok);double d=NowMs()-t0;if(d>g_maxSleepMs)g_maxSleepMs=d;}
       SimStart(*s);
     }
   }
 }
 bool ConsumeEvalSeen(){ return g_evalSeen.exchange(false); }
-bool HasRecentDLSSInput(){return dlssActivity.Recent(GetTickCount64(),Cfg().noDLSSGraceMs);}
+bool HasRecentDLSSInput(){return dlssActivity.Recent(GetTickCount64(),(std::max)(Cfg().noDLSSGraceMs,250u));}
 uint64_t DLSSInputAgeMs(){return dlssActivity.Age(GetTickCount64());}
 
 }

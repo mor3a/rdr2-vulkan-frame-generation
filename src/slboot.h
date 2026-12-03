@@ -18,10 +18,11 @@ SlFns& GetSlFns();
 bool EnsureStreamlineInit();
 void ApplyNativeFrameBudget();
 bool RestartNativeFGResources(unsigned preset);
+bool NativePresetApplicable(unsigned preset);
 bool EnsureStreamlineD3D12Init();
 void* SlProxyFn(const char* name);
 void OnDeviceCreated();
-bool SetDLSSGeneration(bool on);
+bool SetDLSSGeneration(bool on, bool retainWhenOff = true);
 void RearmDLSSGeneration();
 void PollDLSSGState();    // Task 4 fills; called from the present hook
 }

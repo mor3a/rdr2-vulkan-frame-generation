@@ -11,5 +11,6 @@ void NativeHudAcquire(VkSwapchainKHR,uint32_t);
 void NativeHudForget(VkCommandBuffer);
 void NativeHudExecute(VkCommandBuffer,uint32_t,const VkCommandBuffer*);
 void NativeHudSubmit(uint32_t,const VkCommandBuffer*,uint32_t token);
-void NativeHudTag(const VkPresentInfoKHR*,sl::FrameToken&,uint32_t token);
+void NativeHudReset();
+void NativeHudTag(const VkPresentInfoKHR*,sl::FrameToken&,uint32_t token,bool generationActive);
 }

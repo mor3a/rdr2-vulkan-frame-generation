@@ -28,6 +28,45 @@ enum class Kind : uint32_t
     eNgxRuntimeVulkanCreateFeature1 = 14,
     eNgxRuntimeVulkanEvaluateFeature = 15,
     eNgxVulkanAdapterInit = 16,
+    eDlssgPresetBootstrap = 17,
+    eDlssgPresetRead = 18,
+    eDlssgCachedPresetRead = 19,
+    eAmpereRelease = 20,
+    eAmpereRequirements = 21,
+    eAmpereParameters = 22,
+    eAmperePreset = 23,
+    eAmpereD3DDevice = 24,
+    eReflexSetOptions = 25,
+    eReflexSetData = 26,
+    eReflexSleep = 27,
+    eReflexGetState = 28,
+    eNgxD3D12Init = 29,
+    eNgxD3D12InitProject = 30,
+    eSlUpgradeInterface = 31,
+    eSlSetD3DDevice = 32,
+    // OptiScaler's private interposer: hotpatch profile, installed at load.
+    eOptiScalerSlSetD3DDevice = 33,
+    eDlssgEndpointCreate = 34,
+    eDlssgEndpointEvaluate = 35,
+    // RTX 30 Vulkan route: NGX Vulkan ReleaseFeature (provider and runtime),
+    // the runtime's Vulkan requirements/capability parameters, and the
+    // interposer's device setup entries (slSetVulkanInfo, vkCreateDevice).
+    eAmpereVulkanRelease = 36,
+    eAmpereVulkanRequirements = 37,
+    eAmpereVulkanParameters = 38,
+    eSlSetVulkanInfo = 39,
+    eSlVulkanCreateDevice = 40,
+    eSrPresetSelector = 41,
+    eSrPresetReader = 42,
+    eSrPresetReport = 43,
+    // nrouter.1: OptiScaler's own D3D12 NGX exports, serving the game's DLSS calls (relocation path).
+    eOptiScalerNgxD3D12Create = 44,
+    eOptiScalerNgxD3D12Evaluate = 45,
+    eOptiScalerNgxD3D12Release = 46,
+    // dx11nr.1: the NGX runtime's D3D11 entries, carrying DLSS 5 on DirectX 11 games (relocation path).
+    eNgxRuntimeD3D11Create = 47,
+    eNgxRuntimeD3D11Evaluate = 48,
+    eNgxRuntimeD3D11Release = 49,
     eCount,
 };
 
@@ -96,6 +135,12 @@ struct InstallOptions
     // keeps shared NGX runtime entries transparent to unrelated features.
     bool filterForwardArg2 = false;
     uintptr_t requiredForwardArg2 = 0;
+
+    // For loader-notification callers that hold the loader lock: the install
+    // never waits for the registry lock (it returns false if another install
+    // is in progress) and never uses the relocation path, whose thread
+    // suspension must not run under the loader lock.
+    bool nonBlocking = false;
 };
 
 struct Snapshot
@@ -103,6 +148,11 @@ struct Snapshot
     bool installed = false;
     bool current = false;
     bool cachedPointersCovered = false;
+    bool forwarding = false;
+    // Not current, but the entry starts with a jump (another hook's
+    // over our relocated five-byte jump, or ours back after one) and the bytes
+    // after it are unchanged; `original` still forwards to the target.
+    bool overlaid = false;
     Failure failure = Failure::eNone;
     Method method = Method::eUnavailable;
     Kind kind = Kind::eCount;
@@ -137,9 +187,13 @@ using ForwardPreCall = void (WINAPI*)(void* arg1, uintptr_t arg2,
     Handle handle,
     const void* originalCaller) noexcept;
 
+using ForwardGate = bool (WINAPI*)(void*, uintptr_t, const void*, void*,
+    uintptr_t, uintptr_t, Handle, const void*) noexcept;
+
 bool InstallForwarding(Kind kind, HMODULE owner, void* target,
     ForwardPreCall preCall, void*& originalTrampoline,
-    const InstallOptions& options, Handle* installedHandle = nullptr) noexcept;
+    const InstallOptions& options, Handle* installedHandle = nullptr,
+    ForwardGate gate = nullptr, void* rejectedTarget = nullptr) noexcept;
 
 Snapshot ReadSnapshot(Handle handle) noexcept;
 
@@ -151,7 +205,6 @@ Snapshot ReadSnapshot(Kind kind) noexcept;
 // provider or runtime module before the first Evaluate call occurs.
 Snapshot ReadSnapshot(Kind kind, HMODULE owner) noexcept;
 
-void RejectForwarding(uintptr_t result) noexcept;
 size_t RegistryCapacity() noexcept;
 const char* MethodName(Method method) noexcept;
 const char* FailureName(Failure failure) noexcept;

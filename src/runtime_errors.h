@@ -14,25 +14,26 @@ enum class Code : unsigned {
     CameraMissing, CameraApiMissing, CameraStale, InputState, InputInvalid,
     TagsFailed, ConstantsFailed, ProviderInit, ProviderOptions, ProviderState,
     VulkanDevice, MenuInit, MenuRender, FsrRuntime, FsrFeatures, FsrPrepare,
-    FsrPresent, HookInstall, PresentFailed, GenerationStalled, MenuInput, CursorHook, UnlockInit, MenuInputRecursion, FrameIndex, InputMissing, HardwareScheduling, Count
+    FsrPresent, HookInstall, PresentFailed, GenerationStalled, MenuInput, CursorHook, UnlockInit, MenuInputRecursion, FrameIndex, InputMissing, HardwareScheduling,
+    OverlayLayerConflict, DeviceHookBypassed, TensorBackendFallback, DlssNrInitFailed, DlssNrRuntimeFailed, Count
 };
 enum class Warning : std::uint32_t { VRAM=1, Telemetry=2 };
 inline constexpr std::size_t Capacity=static_cast<std::size_t>(Code::Count);
 inline bool Valid(Code c) { return static_cast<unsigned>(c)<Capacity; }
 inline const char* CodeId(Code c) {
-    constexpr const char* ids[]={"FG-101","FG-102","FG-103","FG-104","FG-105","FG-106","FG-107","FG-201","FG-202","FG-203","FG-204","UI-101","UI-102","FG-301","FG-302","FG-303","FG-304","SYS-101","SYS-102","FG-401","UI-103","UI-104","FG-205","UI-105","FG-108","FG-109","FG-206"};
+    constexpr const char* ids[]={"FG-101","FG-102","FG-103","FG-104","FG-105","FG-106","FG-107","FG-201","FG-202","FG-203","FG-204","UI-101","UI-102","FG-301","FG-302","FG-303","FG-304","SYS-101","SYS-102","FG-401","UI-103","UI-104","FG-205","UI-105","FG-108","FG-109","FG-206","SYS-103","SYS-104","FG-207","NR-101","NR-102"};
     static_assert(sizeof(ids)/sizeof(*ids)==Capacity,"Every runtime code needs an ID");
     return Valid(c)?ids[static_cast<unsigned>(c)]:"UNKNOWN";
 }
 inline const char* Title(Code c) {
-    constexpr const char* titles[]={"Camera connection unavailable","Camera API unavailable","Camera data expired","DLSS resource state unavailable","Invalid DLSS inputs","Resource tagging failed","Frame constants rejected","Provider initialization failed","Provider options rejected","Provider state query failed","Vulkan device setup failed","Menu initialization failed","Menu rendering failed","FSR runtime unavailable","FSR Vulkan features unavailable","FSR preparation failed","FSR presentation failed","Hook installation failed","Presentation failed","Frame generation stalled","Menu input fallback active","Menu cursor hooks unavailable","MFG core initialization failed","Nested menu input callback bypassed","Frame index mismatch","DLSS inputs not detected","Windows GPU scheduling required"};
+    constexpr const char* titles[]={"Camera connection unavailable","Camera API unavailable","Camera data expired","DLSS resource state unavailable","Invalid DLSS inputs","Resource tagging failed","Frame constants rejected","Provider initialization failed","Provider options rejected","Provider state query failed","Vulkan device setup failed","Menu initialization failed","Menu rendering failed","FSR runtime unavailable","FSR Vulkan features unavailable","FSR preparation failed","FSR presentation failed","Hook installation failed","Presentation failed","Frame generation stalled","Menu input fallback active","Menu cursor hooks unavailable","MFG core initialization failed","Nested menu input callback bypassed","Frame index mismatch","DLSS inputs not detected","Windows GPU scheduling required","External overlay or Vulkan layer conflict","Vulkan device creation not intercepted","XeFG Tensor backend unavailable (fallback active)","DLSS 5 initialization failed","DLSS 5 paused or evaluation failed"};
     static_assert(sizeof(titles)/sizeof(*titles)==Capacity,"Every runtime code needs a title");
     return Valid(c)?titles[static_cast<unsigned>(c)]:"Unknown error";
 }
 inline const char* Description(Code c) {
     switch(c) {
-    case Code::CameraMissing: return "ScriptHookRDR2 was not detected. Frame generation is paused.";
-    case Code::CameraApiMissing: return "The ScriptHookRDR2 camera API is unavailable. Frame generation is paused.";
+    case Code::CameraMissing: return "External camera provider is unavailable. Frame generation is paused.";
+    case Code::CameraApiMissing: return "External camera API is unavailable. Frame generation is paused.";
     case Code::CameraStale: return "Camera data stopped updating. Frame generation is paused until it resumes.";
     case Code::InputState: return "Depth or motion-vector resource states could not be verified. Frame generation is paused.";
     case Code::InputInvalid: return "The game's DLSS inputs are incomplete. Frame generation is paused.";
@@ -58,13 +59,18 @@ inline const char* Description(Code c) {
     case Code::FrameIndex: return "NVIDIA frame token, DLSS inputs or presentation indices did not match. The mismatched input was rejected.";
     case Code::InputMissing: return "No DLSS input frames were captured during rendering. Frame generation cannot start.";
     case Code::HardwareScheduling: return "Streamline reports that Windows hardware-accelerated GPU scheduling (HAGS) is unavailable. DLSS-G cannot start.";
+    case Code::OverlayLayerConflict: return "An external overlay or Vulkan layer conflicted with mod hook installation. Frame generation or menu hooks may be restricted.";
+    case Code::DeviceHookBypassed: return "The game's Vulkan device was created without passing through the mod's hook. Frame generation and overlay are disabled safely.";
+    case Code::TensorBackendFallback: return "F5Low Tensor backend could not load; XeSS FG fell back to standard libxess_fg.dll.";
+    case Code::DlssNrInitFailed: return "DLSS 5 (Neural Rendering) could not initialize or allocate its feature/GPU resources. The game and frame generation continue normally.";
+    case Code::DlssNrRuntimeFailed: return "DLSS 5 evaluation failed or was automatically paused after sustained slow frames. The game and frame generation continue normally.";
     default: return "An error was reported. See the details below.";
     }
 }
 inline const char* Action(Code c) {
     switch(c) {
-    case Code::CameraMissing: return "Check that ScriptHookRDR2 is loaded. Camera registration will retry.";
-    case Code::CameraApiMissing: return "Check ScriptHookRDR2 compatibility and include its log in your report.";
+    case Code::CameraMissing: return "Switch Camera source to Neutral in Image stability settings.";
+    case Code::CameraApiMissing: return "Switch Camera source to Neutral in Image stability settings.";
     case Code::CameraStale: return "Return to gameplay. Check the log if camera updates do not resume.";
     case Code::InputState: return "Return to gameplay with DLSS enabled. Report the log if this persists.";
     case Code::InputInvalid: return "Check that DLSS is enabled. Include the log if valid inputs do not resume.";
@@ -86,11 +92,17 @@ inline const char* Action(Code c) {
     case Code::FrameIndex: return "Include FG-108 and RDR2VulkanFG.log. Frame index details are recorded automatically.";
     case Code::InputMissing: return "Enable the game's DLSS setting. If it is already enabled, check for another upscaling hook such as OptiScaler and include the log in your report.";
     case Code::HardwareScheduling: return "Enable Hardware-accelerated GPU scheduling in Windows Settings > System > Display > Graphics, then restart Windows.";
+    case Code::OverlayLayerConflict: return "Start overlays like RTSS after launching the game, or disable conflicting Vulkan layers (Overwolf/ReShade), then include SYS-103 and RDR2VulkanFG.log.";
+    case Code::DeviceHookBypassed: return "Check for external Vulkan hooks (RTSS, Overwolf, ReShade, or another ASI/loader) that wrap vkCreateDevice, and include SYS-104 and RDR2VulkanFG.log.";
+    case Code::TensorBackendFallback: return "Verify RDR2VulkanFG\\XeSS\\Tensor\\plugins\\f5low.dll is installed on an NVIDIA RTX GPU, or disable XeFG Tensor Cores in the menu.";
+    case Code::DlssNrInitFailed: return "Verify nvngx_dlssnr.dll and RDR2VulkanFG\\DLSSNR\\nvngx.dll_fgvk.dll are present, check VRAM headroom, and include NR-101 and RDR2VulkanFG.log.";
+    case Code::DlssNrRuntimeFailed: return "Toggle DLSS 5 off/on or lower Working Scale in the menu to retry. Include NR-102 and RDR2VulkanFG.log if it repeats.";
     default: return "Include the log in your report.";
     }
 }
 inline bool AffectsGeneration(Code code) {
-    return code!=Code::MenuInit && code!=Code::MenuRender && code!=Code::MenuInput && code!=Code::CursorHook && code!=Code::UnlockInit && code!=Code::MenuInputRecursion;
+    return code!=Code::MenuInit && code!=Code::MenuRender && code!=Code::MenuInput && code!=Code::CursorHook && code!=Code::UnlockInit && code!=Code::MenuInputRecursion &&
+           code!=Code::OverlayLayerConflict && code!=Code::TensorBackendFallback && code!=Code::DlssNrInitFailed && code!=Code::DlssNrRuntimeFailed;
 }
 struct Entry {
     Code code{};

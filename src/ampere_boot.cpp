@@ -4,6 +4,7 @@
 #include <cstring>
 #include "log.h"
 #include "ampere_boot.h"
+#include "dx_system_loader.h"
 #include "turing_unlock.h"
 #include "core_diagnostics.h"
 #include "config.h"
@@ -29,7 +30,7 @@ void DetectDxgi() {
   AcquireSRWLockExclusive(&g_lock);
   if (g_gpuName[0]) { ReleaseSRWLockExclusive(&g_lock); return; }
   IDXGIFactory1* factory{};
-  if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),reinterpret_cast<void**>(&factory)))) {
+  if (SUCCEEDED(SystemCreateDXGIFactory1(__uuidof(IDXGIFactory1),reinterpret_cast<void**>(&factory)))) {
     for (UINT i=0;;++i) {
       IDXGIAdapter1* adapter{};
       const HRESULT enumerated=factory->EnumAdapters1(i,&adapter);
@@ -124,7 +125,8 @@ bool LoadAmpereUnlock(){
     reinterpret_cast<LPCWSTR>(&LoadAmpereUnlock),&self);
   wchar_t path[MAX_PATH]{};GetModuleFileNameW(self,path,MAX_PATH);
   wchar_t* slash=wcsrchr(path,L'\\');if(!slash){AcquireSRWLockExclusive(&g_lock);g_unlock=failedState;ReleaseSRWLockExclusive(&g_lock);return ada;}*(slash+1)=0;
-  wchar_t full[MAX_PATH]{};swprintf(full,MAX_PATH,L"%sRDR2VulkanFG\\Core\\RTX40MFGCore.dll",path);
+  wchar_t full[MAX_PATH]{};swprintf(full,MAX_PATH,L"%sRDR2VulkanFG\\Ampere\\RTX40MFGCore.dll",path);
+  if(GetFileAttributesW(full)==INVALID_FILE_ATTRIBUTES)swprintf(full,MAX_PATH,L"%sRDR2VulkanFG\\Core\\RTX40MFGCore.dll",path);
   if(turing){
     wchar_t directory[MAX_PATH]{};swprintf(directory,MAX_PATH,L"%sRDR2VulkanFG\\Core\\RTX20",path);
     char error[320]{};
