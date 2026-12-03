@@ -871,7 +871,7 @@ VkResult XessPresent(VkQueue q,const VkPresentInfoKHR* pi){
  if(Cfg().antiTearing && attached && sdk.IsDLSS() && !sdk.VSyncSupported() && !unsupportedVSyncLogged){
   unsupportedVSyncLogged=true;Log("DLSS-G runtime does not report application VSync support; using SyncInterval=0 so the SL pacer controls delivery");
  }
- const bool allowTearingNow=!interval && c.allowTearing && !Cfg().antiTearing && !Rt().vrrMode.load(std::memory_order_relaxed);
+ const bool allowTearingNow=!interval && c.allowTearing && !Cfg().antiTearing && !Rt().vrrMode.load(std::memory_order_relaxed) && !(attached && sdk.IsDLSS());
  const UINT presentFlags=allowTearingNow?DXGI_PRESENT_ALLOW_TEARING:0;
  double presentStart=ClockMs();HRESULT presented=attached?sdk.Present(interval,presentFlags):c.dx->Present(interval,presentFlags);const double presentMs=ClockMs()-presentStart;timings.presentCPU.Add(presentMs);timings.lastPresentMs=presentMs;
  if(attached && sdk.IsDLSS() && generate && in){const uint64_t fv=sdk.InputFenceValue();if(fv)in->slInputFenceValue=fv;}

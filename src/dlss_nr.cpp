@@ -1387,6 +1387,16 @@ static bool IsSupportedFinishedFormat(VkFormat fmt, uint32_t& outModeFlags) {
   }
 }
 
+static bool CanUseDirectPassthrough(const DlssNrSettings& s, uint32_t modeFlags,
+                                    uint32_t evalW, uint32_t evalH, uint32_t nw, uint32_t nh) {
+  return (modeFlags & 1u) != 0u && s.directFinish && nw == evalW && nh == evalH &&
+         s.intensity <= 1.005f && s.transferStrength >= 0.995f && s.colourStrength >= 0.995f &&
+         std::fabs(s.exposureBias - 1.0f) < 0.005f &&
+         std::fabs(s.lookBrightness - 1.0f) < 0.005f &&
+         std::fabs(s.lookContrast - 1.0f) < 0.005f &&
+         std::fabs(s.lookSaturation - 1.0f) < 0.005f;
+}
+
 static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSettings& s,
                    const DlssNrFrame& frame, const char* stageName,
                    VkImage srcImg, VkImageView srcView, VkImageLayout srcOldLayout,
@@ -1395,7 +1405,8 @@ static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSet
                    uint32_t modeFlags,
                    VkImage dstImg, VkImageView dstView, VkImageLayout dstOldLayout,
                    VkPipeline dstComposePipe, VkImageLayout dstFinalLayout,
-                   VkAccessFlags dstFinalAccess, VkPipelineStageFlags dstFinalStage) {
+                   VkAccessFlags dstFinalAccess, VkPipelineStageFlags dstFinalStage,
+                   bool directPassthrough = false, VkImage* outDirectImage = nullptr) {
   if (!c.deviceReady || !cmd || !srcImg || !srcView || !dstImg || !dstView ||
       !dstComposePipe || !frame.depthImage || !frame.depthView || !frame.mvecImage || !frame.mvecView ||
       !evalW || !evalH) {
@@ -1529,111 +1540,134 @@ static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSet
     c.fnBarrier(cmd, srcStage, dstStage, 0u, 0u, nullptr, 1u, &bb, 0u, nullptr);
   };
 
-  if (c.fnFillBuffer) {
-    meterBarrier(0u, 16u,
-                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                 VK_ACCESS_TRANSFER_WRITE_BIT,
-                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                 VK_PIPELINE_STAGE_TRANSFER_BIT);
-    if (!c.meterCleared || resetHistory) {
-      c.fnFillBuffer(cmd, c.meterBuf, 0u, 16u, 0u);
-      meterBarrier(0u, 16u, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-      c.meterCleared = true;
-    } else {
-      c.fnFillBuffer(cmd, c.meterBuf, 4u, 8u, 0u);
-      meterBarrier(4u, 8u, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    }
-  }
-
   const uint32_t ring = c.ringCursor;
   c.ringCursor = (c.ringCursor + 1u) % kRingSize;
 
-  // Unconditionally update Backup & EncodeNet descriptors for this ring slot so reused VkImageView handles never go stale.
-  {
-    VkDescriptorImageInfo bkImg0{c.nearestSampler, srcView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo bkImg1{VK_NULL_HANDLE, c.origBackup.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorBufferInfo buf2{c.meterBuf, 0, 16};
-    VkWriteDescriptorSet bkWrites[3]{};
-    bkWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.backupSets[ring], 0u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &bkImg0, nullptr, nullptr};
-    bkWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.backupSets[ring], 1u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &bkImg1, nullptr, nullptr};
-    bkWrites[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.backupSets[ring], 2u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buf2, nullptr};
-    c.fnUpdateSets(c.device, 3u, bkWrites, 0u, nullptr);
+  const bool useDirectPath = directPassthrough && !needFeatureRebuild && !targetsChanged;
+  if (useDirectPath) {
+    static bool loggedDirect = false;
+    if (!loggedDirect) {
+      loggedDirect = true;
+      Log("DLSS 5: Direct Native passthrough active (zero extra compute shaders)");
+    }
+    const VkImageLayout effectiveSrcOld = (srcOldLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+                                              ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                                              : srcOldLayout;
+    ImageBarrier2(c, cmd,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                  c.nrInput.image, effectiveSrcOld, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                  VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+                  c.nrOutput.image, c.nrOutput.layout, VK_IMAGE_LAYOUT_GENERAL,
+                  VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                  VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    c.nrInput.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    c.nrOutput.layout = VK_IMAGE_LAYOUT_GENERAL;
+  } else {
+    if (c.fnFillBuffer) {
+      meterBarrier(0u, 16u,
+                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT);
+      if (!c.meterCleared || resetHistory) {
+        c.fnFillBuffer(cmd, c.meterBuf, 0u, 16u, 0u);
+        meterBarrier(0u, 16u, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        c.meterCleared = true;
+      } else {
+        c.fnFillBuffer(cmd, c.meterBuf, 4u, 8u, 0u);
+        meterBarrier(4u, 8u, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+      }
+    }
+
+    // Unconditionally update Backup & EncodeNet descriptors for this ring slot so reused VkImageView handles never go stale.
+    {
+      VkDescriptorImageInfo bkImg0{c.nearestSampler, srcView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      VkDescriptorImageInfo bkImg1{VK_NULL_HANDLE, c.origBackup.view, VK_IMAGE_LAYOUT_GENERAL};
+      VkDescriptorBufferInfo buf2{c.meterBuf, 0, 16};
+      VkWriteDescriptorSet bkWrites[3]{};
+      bkWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.backupSets[ring], 0u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &bkImg0, nullptr, nullptr};
+      bkWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.backupSets[ring], 1u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &bkImg1, nullptr, nullptr};
+      bkWrites[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.backupSets[ring], 2u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buf2, nullptr};
+      c.fnUpdateSets(c.device, 3u, bkWrites, 0u, nullptr);
+    }
+    {
+      VkDescriptorImageInfo encImg0{c.linearSampler, c.origBackup.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      VkDescriptorImageInfo encImg1{VK_NULL_HANDLE, c.nrInput.view, VK_IMAGE_LAYOUT_GENERAL};
+      VkDescriptorBufferInfo buf2{c.meterBuf, 0, 16};
+      VkWriteDescriptorSet encWrites[3]{};
+      encWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.encodeNetSets[ring], 0u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &encImg0, nullptr, nullptr};
+      encWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.encodeNetSets[ring], 1u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &encImg1, nullptr, nullptr};
+      encWrites[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.encodeNetSets[ring], 2u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buf2, nullptr};
+      c.fnUpdateSets(c.device, 3u, encWrites, 0u, nullptr);
+    }
+
+    const VkImageLayout effectiveSrcOld = (srcOldLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+                                              ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                              : srcOldLayout;
+    ImageBarrier2(c, cmd,
+                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  srcImg, effectiveSrcOld, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                  VK_ACCESS_SHADER_READ_BIT,
+                  c.origBackup.image, c.origBackup.layout, VK_IMAGE_LAYOUT_GENERAL,
+                  VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                  VK_ACCESS_SHADER_WRITE_BIT);
+    c.origBackup.layout = VK_IMAGE_LAYOUT_GENERAL;
+
+    const uint32_t gx = (evalW + 7u) / 8u;
+    const uint32_t gy = (evalH + 7u) / 8u;
+    BackupPush bp{evalW, evalH, shaderModeFlags, srcOffX, srcOffY};
+    c.fnBindPipe(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.backupPipe);
+    c.fnBindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.backupPipeLayout, 0u, 1u, &c.backupSets[ring], 0u, nullptr);
+    c.fnPushConstants(cmd, c.backupPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(bp), &bp);
+    c.fnDispatch(cmd, gx, gy, 1u);
+
+    if (restoreSrcAfterEncode && srcRestoreLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+        srcRestoreLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+      ImageBarrier(c, cmd, srcImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, srcRestoreLayout,
+                   VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
+    }
+
+    // Downsample & encode full-res origBackup -> netW x netH nrInput
+    ImageBarrier2(c, cmd,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  c.origBackup.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                  c.nrInput.image, c.nrInput.layout, VK_IMAGE_LAYOUT_GENERAL,
+                  VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    c.origBackup.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    c.nrInput.layout = VK_IMAGE_LAYOUT_GENERAL;
+
+    const uint32_t ngx = (nw + 7u) / 8u;
+    const uint32_t ngy = (nh + 7u) / 8u;
+    EncodeNetPush ep{nw, nh, s.exposureBias, shaderModeFlags};
+    c.fnBindPipe(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.encodeNetPipe);
+    c.fnBindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.encodeNetPipeLayout, 0u, 1u, &c.encodeNetSets[ring], 0u, nullptr);
+    c.fnPushConstants(cmd, c.encodeNetPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(ep), &ep);
+    c.fnDispatch(cmd, ngx, ngy, 1u);
+
+    // Transition for DLSS-NR Evaluate (CUDA cubin requires ALL_COMMANDS + MEMORY_READ/WRITE)
+    ImageBarrier2(c, cmd,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                  c.nrInput.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+                  c.nrOutput.image, c.nrOutput.layout, VK_IMAGE_LAYOUT_GENERAL,
+                  VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+                  VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    c.nrInput.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    c.nrOutput.layout = VK_IMAGE_LAYOUT_GENERAL;
   }
-  {
-    VkDescriptorImageInfo encImg0{c.linearSampler, c.origBackup.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo encImg1{VK_NULL_HANDLE, c.nrInput.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorBufferInfo buf2{c.meterBuf, 0, 16};
-    VkWriteDescriptorSet encWrites[3]{};
-    encWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.encodeNetSets[ring], 0u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &encImg0, nullptr, nullptr};
-    encWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.encodeNetSets[ring], 1u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &encImg1, nullptr, nullptr};
-    encWrites[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.encodeNetSets[ring], 2u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buf2, nullptr};
-    c.fnUpdateSets(c.device, 3u, encWrites, 0u, nullptr);
-  }
-
-  const VkImageLayout effectiveSrcOld = (srcOldLayout == VK_IMAGE_LAYOUT_UNDEFINED)
-                                            ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                                            : srcOldLayout;
-  ImageBarrier2(c, cmd,
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                srcImg, effectiveSrcOld, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_ACCESS_SHADER_READ_BIT,
-                c.origBackup.image, c.origBackup.layout, VK_IMAGE_LAYOUT_GENERAL,
-                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-                VK_ACCESS_SHADER_WRITE_BIT);
-  c.origBackup.layout = VK_IMAGE_LAYOUT_GENERAL;
-
-  const uint32_t gx = (evalW + 7u) / 8u;
-  const uint32_t gy = (evalH + 7u) / 8u;
-  BackupPush bp{evalW, evalH, shaderModeFlags, srcOffX, srcOffY};
-  c.fnBindPipe(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.backupPipe);
-  c.fnBindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.backupPipeLayout, 0u, 1u, &c.backupSets[ring], 0u, nullptr);
-  c.fnPushConstants(cmd, c.backupPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(bp), &bp);
-  c.fnDispatch(cmd, gx, gy, 1u);
-
-  if (restoreSrcAfterEncode && srcRestoreLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
-      srcRestoreLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-    ImageBarrier(c, cmd, srcImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, srcRestoreLayout,
-                 VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
-                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
-  }
-
-  // Downsample & encode full-res origBackup -> netW x netH nrInput
-  ImageBarrier2(c, cmd,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                c.origBackup.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                c.nrInput.image, c.nrInput.layout, VK_IMAGE_LAYOUT_GENERAL,
-                VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-  c.origBackup.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  c.nrInput.layout = VK_IMAGE_LAYOUT_GENERAL;
-
-  const uint32_t ngx = (nw + 7u) / 8u;
-  const uint32_t ngy = (nh + 7u) / 8u;
-  EncodeNetPush ep{nw, nh, s.exposureBias, shaderModeFlags};
-  c.fnBindPipe(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.encodeNetPipe);
-  c.fnBindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.encodeNetPipeLayout, 0u, 1u, &c.encodeNetSets[ring], 0u, nullptr);
-  c.fnPushConstants(cmd, c.encodeNetPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(ep), &ep);
-  c.fnDispatch(cmd, ngx, ngy, 1u);
-
-  // Transition for DLSS-NR Evaluate (CUDA cubin requires ALL_COMMANDS + MEMORY_READ/WRITE)
-  ImageBarrier2(c, cmd,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                c.nrInput.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
-                c.nrOutput.image, c.nrOutput.layout, VK_IMAGE_LAYOUT_GENERAL,
-                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
-                VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-  c.nrInput.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  c.nrOutput.layout = VK_IMAGE_LAYOUT_GENERAL;
 
   auto* p = c.evalParams ? c.evalParams : c.params;
   P_Reset(p);
@@ -1790,57 +1824,67 @@ static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSet
 
   GpuTex& finalNr = (effectivePasses == 2) ? c.nrMid : c.nrOutput;
 
-  // Unconditionally update Compose descriptors for this ring slot so reused VkImageView handles never go stale.
-  {
-    VkDescriptorImageInfo img0{c.nearestSampler, c.origBackup.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo img1{c.linearSampler, c.nrInput.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo img2{c.linearSampler, finalNr.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo img3{VK_NULL_HANDLE, dstView, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorBufferInfo buf4{c.meterBuf, 0, 16};
-    VkWriteDescriptorSet writes[5]{};
-    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.composeSets[ring], 0u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &img0, nullptr, nullptr};
-    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.composeSets[ring], 1u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &img1, nullptr, nullptr};
-    writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.composeSets[ring], 2u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &img2, nullptr, nullptr};
-    writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.composeSets[ring], 3u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &img3, nullptr, nullptr};
-    writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.composeSets[ring], 4u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buf4, nullptr};
-    c.fnUpdateSets(c.device, 5u, writes, 0u, nullptr);
+  if (useDirectPath) {
+    ImageBarrier(c, cmd, finalNr.image, VK_IMAGE_LAYOUT_GENERAL, dstFinalLayout,
+                 VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, dstFinalAccess,
+                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dstFinalStage);
+    finalNr.layout = dstFinalLayout;
+    if (outDirectImage) *outDirectImage = finalNr.image;
+  } else {
+    // Unconditionally update Compose descriptors for this ring slot so reused VkImageView handles never go stale.
+    {
+      VkDescriptorImageInfo img0{c.nearestSampler, c.origBackup.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      VkDescriptorImageInfo img1{c.linearSampler, c.nrInput.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      VkDescriptorImageInfo img2{c.linearSampler, finalNr.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      VkDescriptorImageInfo img3{VK_NULL_HANDLE, dstView, VK_IMAGE_LAYOUT_GENERAL};
+      VkDescriptorBufferInfo buf4{c.meterBuf, 0, 16};
+      VkWriteDescriptorSet writes[5]{};
+      writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.composeSets[ring], 0u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &img0, nullptr, nullptr};
+      writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.composeSets[ring], 1u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &img1, nullptr, nullptr};
+      writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.composeSets[ring], 2u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &img2, nullptr, nullptr};
+      writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.composeSets[ring], 3u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &img3, nullptr, nullptr};
+      writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c.composeSets[ring], 4u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buf4, nullptr};
+      c.fnUpdateSets(c.device, 5u, writes, 0u, nullptr);
+    }
+
+    ImageBarrier2(c, cmd,
+                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  finalNr.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                  VK_ACCESS_SHADER_READ_BIT,
+                  dstImg, dstOldLayout, VK_IMAGE_LAYOUT_GENERAL,
+                  VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                  VK_ACCESS_SHADER_WRITE_BIT);
+    finalNr.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    meterBarrier(4u, 8u, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+    const uint32_t gx = (evalW + 7u) / 8u;
+    const uint32_t gy = (evalH + 7u) / 8u;
+    const float tr = (std::clamp)(s.transferStrength, 0.0f, 1.0f);
+    const float ov = DlssNrPerceptualOverdrive(s.intensity);
+    ComposePush cp{evalW, evalH, s.exposureBias, tr, s.colourStrength, s.maxRatio, shaderModeFlags, ov,
+                   s.lookBrightness, s.lookContrast, s.lookSaturation};
+    c.fnBindPipe(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dstComposePipe);
+    c.fnBindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.composePipeLayout, 0u, 1u, &c.composeSets[ring], 0u, nullptr);
+    c.fnPushConstants(cmd, c.composePipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(cp), &cp);
+    c.fnDispatch(cmd, gx, gy, 1u);
+
+    if (!(shaderModeFlags & 1u) && !(shaderModeFlags & 2u) && c.fnCopyBuffer) {
+      meterBarrier(12u, 4u, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+      VkBufferCopy wpCopy{12u, 0u, 4u};
+      c.fnCopyBuffer(cmd, c.meterBuf, c.meterBuf, 1u, &wpCopy);
+      meterBarrier(0u, 4u, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+
+    ImageBarrier(c, cmd, dstImg, VK_IMAGE_LAYOUT_GENERAL, dstFinalLayout,
+                 VK_ACCESS_SHADER_WRITE_BIT, dstFinalAccess,
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dstFinalStage);
   }
-
-  ImageBarrier2(c, cmd,
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                finalNr.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                VK_ACCESS_SHADER_READ_BIT,
-                dstImg, dstOldLayout, VK_IMAGE_LAYOUT_GENERAL,
-                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-                VK_ACCESS_SHADER_WRITE_BIT);
-  finalNr.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-  meterBarrier(4u, 8u, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-
-  const float tr = (std::clamp)(s.transferStrength, 0.0f, 1.0f);
-  const float ov = DlssNrPerceptualOverdrive(s.intensity);
-  ComposePush cp{evalW, evalH, s.exposureBias, tr, s.colourStrength, s.maxRatio, shaderModeFlags, ov,
-                 s.lookBrightness, s.lookContrast, s.lookSaturation};
-  c.fnBindPipe(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dstComposePipe);
-  c.fnBindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.composePipeLayout, 0u, 1u, &c.composeSets[ring], 0u, nullptr);
-  c.fnPushConstants(cmd, c.composePipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(cp), &cp);
-  c.fnDispatch(cmd, gx, gy, 1u);
-
-  if (!(shaderModeFlags & 1u) && !(shaderModeFlags & 2u) && c.fnCopyBuffer) {
-    meterBarrier(12u, 4u, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    VkBufferCopy wpCopy{12u, 0u, 4u};
-    c.fnCopyBuffer(cmd, c.meterBuf, c.meterBuf, 1u, &wpCopy);
-    meterBarrier(0u, 4u, VK_ACCESS_TRANSFER_WRITE_BIT,
-                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-  }
-
-  ImageBarrier(c, cmd, dstImg, VK_IMAGE_LAYOUT_GENERAL, dstFinalLayout,
-               VK_ACCESS_SHADER_WRITE_BIT, dstFinalAccess,
-               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dstFinalStage);
 
   c.failed = false;
   c.loggedEvalError = false;
@@ -2111,15 +2155,6 @@ bool DlssNrApplyFinishedPicture(VkCommandBuffer cmd, VkImage targetImage, VkImag
     RuntimeErrors::ReportError(RuntimeErrors::Code::DlssNrInitFailed, c.status.statusText, int(c.status.lastError));
     return false;
   }
-  if (!EnsureAuxTex(c, c.finishedStage, c.finW, c.finH, width, height)) {
-    c.failed = true;
-    c.status.active = false;
-    c.status.failed = true;
-    c.status.state = DlssNrState::Failed;
-    CopyStatusText(c.status, "Failed to allocate DLSS 5 finished-picture stage");
-    return false;
-  }
-
   const VkImageLayout effectiveCurLayout = (currentLayout == VK_IMAGE_LAYOUT_UNDEFINED)
                                                ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                                                : currentLayout;
@@ -2130,6 +2165,71 @@ bool DlssNrApplyFinishedPicture(VkCommandBuffer cmd, VkImage targetImage, VkImag
   region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
   region.dstOffsets[0] = {0, 0, 0};
   region.dstOffsets[1] = {int32_t(width), int32_t(height), 1};
+
+  uint32_t nw = width, nh = height;
+  DlssNrNetworkDimensions(width, height, DlssNrEffectiveScale(s), nw, nh);
+  const bool useDirect = CanUseDirectPassthrough(s, modeFlags, width, height, nw, nh) &&
+                         c.activeHandle && !DlssNrFeatureSignatureChanged(c.activeSettings, s) &&
+                         c.featW == width && c.featH == height &&
+                         c.targetW == width && c.targetH == height &&
+                         c.targetNetW == width && c.targetNetH == height &&
+                         c.nrInput.image && c.nrInput.view &&
+                         c.nrOutput.image && c.nrOutput.view;
+
+  if (useDirect) {
+    ImageBarrier(c, cmd, targetImage, effectiveCurLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_ACCESS_TRANSFER_READ_BIT,
+                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    ImageBarrier(c, cmd, c.nrInput.image, c.nrInput.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                 VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                 VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    c.fnBlitImage(cmd, targetImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  c.nrInput.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region, VK_FILTER_NEAREST);
+    c.nrInput.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+
+    VkImage directOutImg{};
+    const bool ok = RunDlssNrPass(
+        c, cmd, s, c.finishedFrame, "Finished Picture",
+        c.nrInput.image, c.nrInput.view, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, false,
+        0u, 0u, width, height, modeFlags,
+        c.nrOutput.image, c.nrOutput.view, c.nrOutput.layout,
+        c.composePipe16f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, true, &directOutImg);
+
+    if (!ok || !directOutImg) {
+      ImageBarrier(c, cmd, targetImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, effectiveCurLayout,
+                   VK_ACCESS_TRANSFER_READ_BIT,
+                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+      return false;
+    }
+
+    ImageBarrier(c, cmd, targetImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                 VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    c.fnBlitImage(cmd, directOutImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  targetImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region, VK_FILTER_NEAREST);
+    ImageBarrier(c, cmd, targetImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, effectiveCurLayout,
+                 VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+
+    c.finishedTracker.MarkApplied(uint64_t(uintptr_t(cmd)), uint64_t(uintptr_t(targetImage)));
+    (void)targetView;
+    return true;
+  }
+
+  if (!EnsureAuxTex(c, c.finishedStage, c.finW, c.finH, width, height)) {
+    c.failed = true;
+    c.status.active = false;
+    c.status.failed = true;
+    c.status.state = DlssNrState::Failed;
+    CopyStatusText(c.status, "Failed to allocate DLSS 5 finished-picture stage");
+    return false;
+  }
 
   ImageBarrier(c, cmd, targetImage, effectiveCurLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
