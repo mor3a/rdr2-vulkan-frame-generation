@@ -1238,8 +1238,30 @@ static void VKAPI_CALL CaptureFreeCommands(VkDevice d,VkCommandPool p,uint32_t n
 static VkResult VKAPI_CALL CaptureCreateImage(VkDevice d,const VkImageCreateInfo* ci,const VkAllocationCallbacks* a,VkImage* out){
   if(IsGpuBlocked() || ForceReal() || CallerIsStreamline(_ReturnAddress()) || (g_ownedDevice.load() && d!=g_ownedDevice.load()))return rawCreateImage(d,ci,a,out);
   if(IsDX12Bridge(Cfg().provider)){auto fn=(PFN_vkCreateImage)XessOverride("vkCreateImage",(PFN_vkVoidFunction)rawCreateImage);if(fn!=rawCreateImage)return fn(d,ci,a,out);}
-  auto r=rawCreateImage(d,ci,a,out);
-  if(r==VK_SUCCESS && ci && out){std::lock_guard<std::mutex> lock(resource_detail::mutex);resource_detail::images[*out]={ci->initialLayout,ci->usage,ci->format,ci->extent.width,ci->extent.height};}
+  VkImageCreateInfo upgraded{};
+  const VkImageCreateInfo* useCi=ci;
+  bool changed=false;
+  if(ci && gPhysicalDevice && ci->samples==VK_SAMPLE_COUNT_1_BIT &&
+     !(ci->flags&(VK_IMAGE_CREATE_SPARSE_BINDING_BIT|VK_IMAGE_CREATE_PROTECTED_BIT|VK_IMAGE_CREATE_DISJOINT_BIT)) &&
+     (ci->format==VK_FORMAT_R16G16_SFLOAT || ci->format==VK_FORMAT_D32_SFLOAT_S8_UINT || ci->format==VK_FORMAT_D32_SFLOAT) &&
+     (ci->usage&(VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+     !(ci->usage&VK_IMAGE_USAGE_TRANSFER_SRC_BIT)){
+    auto query=(PFN_vkGetPhysicalDeviceFormatProperties)LoaderFn("vkGetPhysicalDeviceFormatProperties");
+    VkFormatProperties props{};
+    if(query){
+      query(gPhysicalDevice,ci->format,&props);
+      auto features=ci->tiling==VK_IMAGE_TILING_OPTIMAL?props.optimalTilingFeatures:props.linearTilingFeatures;
+      if(features&VK_FORMAT_FEATURE_TRANSFER_SRC_BIT){
+        upgraded=*ci;
+        upgraded.usage|=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        useCi=&upgraded;
+        changed=true;
+      }
+    }
+  }
+  auto r=rawCreateImage(d,useCi,a,out);
+  if(r!=VK_SUCCESS && changed){useCi=ci;r=rawCreateImage(d,useCi,a,out);}
+  if(r==VK_SUCCESS && useCi && out){std::lock_guard<std::mutex> lock(resource_detail::mutex);resource_detail::images[*out]={useCi->initialLayout,useCi->usage,useCi->format,useCi->extent.width,useCi->extent.height};}
   return r;
 }
 static void VKAPI_CALL CaptureDestroyImage(VkDevice d,VkImage image,const VkAllocationCallbacks* a){

@@ -1060,10 +1060,16 @@ static NVSDK_NGX_Result __cdecl h_NgxEvaluate(VkCommandBuffer cmd, const NVSDK_N
         nrFrame.outW=outW;
         nrFrame.outH=outH;
         ImageState dInfo{},dState{},mInfo{},mState{};
-        if(input.depthImage)FindImageInfo(input.depthImage,dInfo);
-        if(input.depthImage)FindImageState(cmd,input.depthImage,dState,input.depthAspect);
-        if(input.mvecImage)FindImageInfo(input.mvecImage,mInfo);
-        if(input.mvecImage)FindImageState(cmd,input.mvecImage,mState,input.mvecAspect);
+        if(input.depthImage){
+          FindImageInfo(input.depthImage,dInfo);
+          if(!FindImageState(cmd,input.depthImage,dState,input.depthAspect) || dState.layout==VK_IMAGE_LAYOUT_UNDEFINED)
+            dState.layout=FindReadableFallbackLayout(input.depthImage,true);
+        }
+        if(input.mvecImage){
+          FindImageInfo(input.mvecImage,mInfo);
+          if(!FindImageState(cmd,input.mvecImage,mState,input.mvecAspect) || mState.layout==VK_IMAGE_LAYOUT_UNDEFINED)
+            mState.layout=FindReadableFallbackLayout(input.mvecImage,false);
+        }
         DlssNrRecordFinishedInputs(cmd,nrFrame,dState.layout,dInfo.usage,mState.layout,mInfo.usage,g_nrEvalSerial.fetch_add(1,std::memory_order_relaxed)+1u);
         DlssNrApply(cmd,nrFrame);
       }

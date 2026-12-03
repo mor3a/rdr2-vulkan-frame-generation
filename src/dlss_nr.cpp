@@ -287,6 +287,8 @@ struct DlssNrContext {
   DlssNrSettings pendingSettings{};
   DlssNrSettings lastEvalSettings{};
   uint32_t featW{}, featH{}, netW{}, netH{};
+  bool nativeScalingActive{false};
+  bool nativeScalingProbedFailed{false};
   uint32_t pendingNetW{}, pendingNetH{};
   uint64_t pendingChangeTick{};
   bool hasPendingRebuild{};
@@ -836,6 +838,7 @@ void ReleaseNrFeature(DlssNrContext& c) {
   if (result != kNgxSuccess) Log("DLSS-NR ReleaseFeature failed: 0x%x", result);
   c.activeHandle = nullptr;
   c.featW = c.featH = c.netW = c.netH = 0;
+  c.nativeScalingActive = false;
 }
 
 void ReleaseBeforeRecreate(DlssNrContext& c, bool releaseFeature, bool releaseMainTargets, int activePlacement) {
@@ -1426,7 +1429,10 @@ static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSet
   const bool netSizeChanged = (c.netW != nw || c.netH != nh);
   bool sigChanged = DlssNrFeatureSignatureChanged(c.activeSettings, s);
   bool needFeatureRebuild = !c.activeHandle || evalSizeChanged || netSizeChanged || sigChanged;
-  bool targetsChanged = (c.targetW != evalW || c.targetH != evalH || c.targetNetW != nw || c.targetNetH != nh ||
+  const bool wantNativeScaling = !c.nativeScalingProbedFailed;
+  uint32_t texW = wantNativeScaling ? evalW : nw;
+  uint32_t texH = wantNativeScaling ? evalH : nh;
+  bool targetsChanged = (c.targetW != evalW || c.targetH != evalH || c.targetNetW != texW || c.targetNetH != texH ||
                          !c.origBackup.image || !c.nrInput.image || !c.nrOutput.image);
   if (!c.performance.Limited() && c.activeHandle && !evalSizeChanged && (sigChanged || netSizeChanged) && c.netW && c.netH) {
     if (!c.hasPendingRebuild || DlssNrFeatureSignatureChanged(c.pendingSettings, s) ||
@@ -1440,6 +1446,8 @@ static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSet
     if (frameTick - c.pendingChangeTick < 400ull) {
       nw = c.netW;
       nh = c.netH;
+      texW = c.nativeScalingActive ? evalW : nw;
+      texH = c.nativeScalingActive ? evalH : nh;
       needFeatureRebuild = false;
       targetsChanged = false;
     } else {
@@ -1452,7 +1460,7 @@ static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSet
   ReleaseBeforeRecreate(c, needFeatureRebuild, targetsChanged, s.placement);
   if (needFeatureRebuild) LogNrMemoryBudget(c, "before-feature");
 
-  if (!EnsureTargets(c, evalW, evalH, nw, nh)) {
+  if (!EnsureTargets(c, evalW, evalH, texW, texH)) {
     c.failed = true;
     c.status.active = false;
     c.status.failed = true;
@@ -1466,23 +1474,46 @@ static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSet
     c.performance.ResetCadence();
     const int resolvedPreset = DlssNrResolvePreset(s.preset, c.deviceLocalVramMB);
 
-    auto* p = c.params;
-    P_Reset(p);
-    c.fnPopulate(p);
-    P_SetUI(p, "CreationNodeMask", 1u);
-    P_SetUI(p, "VisibilityNodeMask", 1u);
-    // Execute neural inference at physical netW x netH (ScalingRatio=1.0) so lower
-    // Working Scale cuts tensor compute work proportionally and boosts FPS.
-    P_SetUI(p, "DLSSNR.Width", nw);
-    P_SetUI(p, "DLSSNR.Height", nh);
-    P_SetF(p, "DLSSNR.ScalingRatio", 1.0f);
-    P_SetI(p, "DLSSNR.Style", s.style);
-    P_SetI(p, "DLSSNR.Hint.Render.Preset", resolvedPreset);
-    P_SetI(p, "DLSSNR.DepthInverted", (frame.featureFlags & kNgxFlagDepthInverted) ? 1 : 0);
-    P_SetI(p, "DLSSNR.Enabled", 1);
+    auto tryCreate = [&](uint32_t createW, uint32_t createH, float ratio, void*& outHandle) -> uint32_t {
+      auto* cp = c.params;
+      P_Reset(cp);
+      c.fnPopulate(cp);
+      P_SetUI(cp, "CreationNodeMask", 1u);
+      P_SetUI(cp, "VisibilityNodeMask", 1u);
+      P_SetUI(cp, "DLSSNR.Width", createW);
+      P_SetUI(cp, "DLSSNR.Height", createH);
+      P_SetF(cp, "DLSSNR.ScalingRatio", ratio);
+      P_SetI(cp, "DLSSNR.Style", s.style);
+      P_SetI(cp, "DLSSNR.Hint.Render.Preset", resolvedPreset);
+      P_SetI(cp, "DLSSNR.DepthInverted", (frame.featureFlags & kNgxFlagDepthInverted) ? 1 : 0);
+      P_SetI(cp, "DLSSNR.Enabled", 1);
+      outHandle = nullptr;
+      return c.fnCreate(c.device, cmd, kNgxFeatureDlssNr, cp, &outHandle);
+    };
 
     void* nextHandle = nullptr;
-    const uint32_t cr = c.fnCreate(c.device, cmd, kNgxFeatureDlssNr, p, &nextHandle);
+    bool usedNativeScaling = wantNativeScaling;
+    uint32_t cr = tryCreate(usedNativeScaling ? evalW : nw,
+                            usedNativeScaling ? evalH : nh,
+                            usedNativeScaling ? effScale : 1.0f,
+                            nextHandle);
+    if ((cr != kNgxSuccess || !nextHandle) && usedNativeScaling && effScale < 0.995f) {
+      Log("DLSS 5: native ScalingRatio=%.2f rejected (0x%x); falling back to legacy scaled targets", effScale, cr);
+      c.nativeScalingProbedFailed = true;
+      usedNativeScaling = false;
+      texW = nw;
+      texH = nh;
+      if (!EnsureTargets(c, evalW, evalH, texW, texH)) {
+        c.failed = true;
+        c.status.active = false;
+        c.status.failed = true;
+        c.status.state = DlssNrState::Failed;
+        CopyStatusText(c.status, "Failed to allocate DLSS 5 GPU textures");
+        RuntimeErrors::ReportError(RuntimeErrors::Code::DlssNrInitFailed, "Failed to allocate DLSS 5 GPU textures");
+        return false;
+      }
+      cr = tryCreate(nw, nh, 1.0f, nextHandle);
+    }
     if (cr != kNgxSuccess || !nextHandle) {
       c.failed = true;
       c.status.active = false;
@@ -1501,13 +1532,18 @@ static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSet
     c.featH = evalH;
     c.netW = nw;
     c.netH = nh;
+    c.nativeScalingActive = usedNativeScaling;
     c.needReset = true;
-    Log("DLSS 5: feature created stage=%s out=%ux%u net=%ux%u scale=%.2f mode=%d style=%d preset=%d (resolved=%d vramMB=%llu)",
-        stageName, evalW, evalH, nw, nh, effScale, s.scaleMode, s.style, s.preset, resolvedPreset, (unsigned long long)c.deviceLocalVramMB);
+    Log("DLSS 5: feature created stage=%s out=%ux%u net=%ux%u tex=%ux%u scale=%.2f nativeGuided=%d mode=%d style=%d preset=%d (resolved=%d vramMB=%llu)",
+        stageName, evalW, evalH, nw, nh, texW, texH, effScale, usedNativeScaling ? 1 : 0,
+        s.scaleMode, s.style, s.preset, resolvedPreset, (unsigned long long)c.deviceLocalVramMB);
+  } else {
+    texW = c.nativeScalingActive ? evalW : nw;
+    texH = c.nativeScalingActive ? evalH : nh;
   }
 
   int effectivePasses = s.passes;
-  if (!EnsureMidTex(c, nw, nh, effectivePasses > 1)) effectivePasses = 1;
+  if (!EnsureMidTex(c, texW, texH, effectivePasses > 1)) effectivePasses = 1;
 
   // Synchronize meter SSBO before Backup: full clear on reset/first/mode change, or zero sum+cnt per frame
   const bool evalParamsChanged = c.hasLastEvalSettings && DlssNrEvalParamsChanged(c.lastEvalSettings, s);
@@ -1649,9 +1685,9 @@ static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSet
     c.origBackup.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     c.nrInput.layout = VK_IMAGE_LAYOUT_GENERAL;
 
-    const uint32_t ngx = (nw + 7u) / 8u;
-    const uint32_t ngy = (nh + 7u) / 8u;
-    EncodeNetPush ep{nw, nh, s.exposureBias, shaderModeFlags};
+    const uint32_t ngx = (texW + 7u) / 8u;
+    const uint32_t ngy = (texH + 7u) / 8u;
+    EncodeNetPush ep{texW, texH, s.exposureBias, shaderModeFlags};
     c.fnBindPipe(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.encodeNetPipe);
     c.fnBindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.encodeNetPipeLayout, 0u, 1u, &c.encodeNetSets[ring], 0u, nullptr);
     c.fnPushConstants(cmd, c.encodeNetPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(ep), &ep);
@@ -1673,9 +1709,9 @@ static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSet
   P_Reset(p);
   c.fnPopulate(p);
   NrResourceVK resColor = MakeImageRes(c.nrInput.image, c.nrInput.view, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                       nw, nh, VK_IMAGE_ASPECT_COLOR_BIT, false);
+                                       texW, texH, VK_IMAGE_ASPECT_COLOR_BIT, false);
   NrResourceVK resOutput = MakeImageRes(c.nrOutput.image, c.nrOutput.view, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                        nw, nh, VK_IMAGE_ASPECT_COLOR_BIT, true);
+                                        texW, texH, VK_IMAGE_ASPECT_COLOR_BIT, true);
   NrResourceVK resDepth = MakeImageRes(frame.depthImage, frame.depthView, frame.depthFormat,
                                        frame.depthW, frame.depthH, VK_IMAGE_ASPECT_DEPTH_BIT, false);
   NrResourceVK resMvec = MakeImageRes(frame.mvecImage, frame.mvecView, frame.mvecFormat,
@@ -1693,13 +1729,13 @@ static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSet
 
   P_SetUI(p, "DLSSNR.ColorSubrectBaseX", 0u);
   P_SetUI(p, "DLSSNR.ColorSubrectBaseY", 0u);
-  P_SetUI(p, "DLSSNR.ColorSubrectWidth", nw);
-  P_SetUI(p, "DLSSNR.ColorSubrectHeight", nh);
+  P_SetUI(p, "DLSSNR.ColorSubrectWidth", texW);
+  P_SetUI(p, "DLSSNR.ColorSubrectHeight", texH);
 
   P_SetUI(p, "DLSSNR.OutputSubrectBaseX", 0u);
   P_SetUI(p, "DLSSNR.OutputSubrectBaseY", 0u);
-  P_SetUI(p, "DLSSNR.OutputSubrectWidth", nw);
-  P_SetUI(p, "DLSSNR.OutputSubrectHeight", nh);
+  P_SetUI(p, "DLSSNR.OutputSubrectWidth", texW);
+  P_SetUI(p, "DLSSNR.OutputSubrectHeight", texH);
 
   P_SetUI(p, "DLSSNR.DepthSubrectBaseX", frame.depthX < frame.depthW ? frame.depthX : 0u);
   P_SetUI(p, "DLSSNR.DepthSubrectBaseY", frame.depthY < frame.depthH ? frame.depthY : 0u);
@@ -1711,13 +1747,13 @@ static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSet
   P_SetUI(p, "DLSSNR.MVecSubrectWidth", mvW);
   P_SetUI(p, "DLSSNR.MVecSubrectHeight", mvH);
 
-  const float nrMvScaleX = DlssNrScaleMotionVector(frame.mvScaleX, nw, evalW);
-  const float nrMvScaleY = DlssNrScaleMotionVector(frame.mvScaleY, nh, evalH);
+  const float nrMvScaleX = c.nativeScalingActive ? frame.mvScaleX : DlssNrScaleMotionVector(frame.mvScaleX, texW, evalW);
+  const float nrMvScaleY = c.nativeScalingActive ? frame.mvScaleY : DlssNrScaleMotionVector(frame.mvScaleY, texH, evalH);
   P_SetF(p, "DLSSNR.MVecScaleX", nrMvScaleX);
   P_SetF(p, "DLSSNR.MVecScaleY", nrMvScaleY);
   P_SetI(p, "DLSSNR.DepthInverted", (frame.featureFlags & kNgxFlagDepthInverted) ? 1 : 0);
 
-  P_SetF(p, "DLSSNR.ScalingRatio", 1.0f);
+  P_SetF(p, "DLSSNR.ScalingRatio", c.nativeScalingActive ? effScale : 1.0f);
   P_SetI(p, "DLSSNR.Style", s.style);
   P_SetI(p, "DLSSNR.UICorrection", 0);
   P_SetF(p, "DLSSNR.Intensity", (std::min)(s.intensity, 1.0f));
@@ -1765,9 +1801,9 @@ static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSet
     c.nrMid.layout = VK_IMAGE_LAYOUT_GENERAL;
 
     NrResourceVK resOutRead = MakeImageRes(c.nrOutput.image, c.nrOutput.view, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                           nw, nh, VK_IMAGE_ASPECT_COLOR_BIT, false);
+                                           texW, texH, VK_IMAGE_ASPECT_COLOR_BIT, false);
     NrResourceVK resMidWrite = MakeImageRes(c.nrMid.image, c.nrMid.view, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                            nw, nh, VK_IMAGE_ASPECT_COLOR_BIT, true);
+                                            texW, texH, VK_IMAGE_ASPECT_COLOR_BIT, true);
     P_SetPtr(p, "DLSSNR.Color", &resOutRead);
     P_SetPtr(p, "DLSSNR.Output", &resMidWrite);
     P_SetF(p, "DLSSNR.Intensity", (std::min)(s.intensity, 1.0f) * 0.70f);
@@ -1790,7 +1826,7 @@ static bool RunDlssNrPass(DlssNrContext& c, VkCommandBuffer cmd, const DlssNrSet
       c.nrOutput.layout = VK_IMAGE_LAYOUT_GENERAL;
 
       NrResourceVK resMidRead = MakeImageRes(c.nrMid.image, c.nrMid.view, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                             nw, nh, VK_IMAGE_ASPECT_COLOR_BIT, false);
+                                             texW, texH, VK_IMAGE_ASPECT_COLOR_BIT, false);
       P_SetPtr(p, "DLSSNR.Color", &resMidRead);
       P_SetPtr(p, "DLSSNR.Output", &resOutput);
       P_SetF(p, "DLSSNR.Intensity", (std::min)(s.intensity, 1.0f) * 0.70f);
@@ -2168,11 +2204,13 @@ bool DlssNrApplyFinishedPicture(VkCommandBuffer cmd, VkImage targetImage, VkImag
 
   uint32_t nw = width, nh = height;
   DlssNrNetworkDimensions(width, height, DlssNrEffectiveScale(s), nw, nh);
-  const bool useDirect = CanUseDirectPassthrough(s, modeFlags, width, height, nw, nh) &&
+  const uint32_t texW = !c.nativeScalingProbedFailed ? width : nw;
+  const uint32_t texH = !c.nativeScalingProbedFailed ? height : nh;
+  const bool useDirect = CanUseDirectPassthrough(s, modeFlags, width, height, texW, texH) &&
                          c.activeHandle && !DlssNrFeatureSignatureChanged(c.activeSettings, s) &&
                          c.featW == width && c.featH == height &&
                          c.targetW == width && c.targetH == height &&
-                         c.targetNetW == width && c.targetNetH == height &&
+                         c.targetNetW == texW && c.targetNetH == texH &&
                          c.nrInput.image && c.nrInput.view &&
                          c.nrOutput.image && c.nrOutput.view;
 
@@ -2411,6 +2449,8 @@ void DlssNrShutdown() {
   }
   c.deviceReady = false;
   c.device = VK_NULL_HANDLE;
+  c.nativeScalingActive = false;
+  c.nativeScalingProbedFailed = false;
   c.status.active = false;
   c.status.state = DlssNrState::Disabled;
   CopyStatusText(c.status, "Shutdown");
