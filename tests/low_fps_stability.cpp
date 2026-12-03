@@ -18,13 +18,12 @@ int main() {
   assert(!ShouldRunDerivedCamera(CameraSource::Neutral, false, 16.67f, false));
   assert(!ShouldRunDerivedCamera(CameraSource::Neutral, false, 16.67f, true));
 
-  // Low FPS (20-30 FPS, 33.3-50ms): preserves user DepthSeparation and enables non-blocking derived camera motion with hysteresis.
+  // Low FPS (20-30 FPS, 33.3-50ms): preserves user DepthSeparation while Neutral never auto-enables GPU readback stalls.
   assert(EffectiveDepthSeparation(10.0f, 33.33f) == 10.0f);
   assert(EffectiveDepthSeparation(10.0f, 45.0f) == 10.0f);
   assert(EffectiveDepthSeparation(70.0f, 45.0f) == 70.0f);
-  assert(ShouldRunDerivedCamera(CameraSource::Neutral, false, 33.33f, false));
-  assert(ShouldRunDerivedCamera(CameraSource::Neutral, false, 20.0f, true));
-  assert(!ShouldRunDerivedCamera(CameraSource::Neutral, false, 20.0f, false));
+  assert(!ShouldRunDerivedCamera(CameraSource::Neutral, false, 33.33f, false));
+  assert(!ShouldRunDerivedCamera(CameraSource::Neutral, false, 20.0f, true));
   assert(!ShouldRunDerivedCamera(CameraSource::Neutral, false, 18.0f, true));
   assert(!ShouldRunDerivedCamera(CameraSource::Sampled, false, 33.33f, false));
   assert(ShouldRunDerivedCamera(CameraSource::Derived, false, 16.67f, false));

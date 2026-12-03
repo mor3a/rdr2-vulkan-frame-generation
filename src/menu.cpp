@@ -696,7 +696,7 @@ void MenuBuildUI(){
     const char* providers[]={"DLSS-G","XeSS FG","FSR FG","ANR FG","Off"};
     const bool fsr=IsNativeFsr(ActiveProvider()),anr=IsNativeAnr(ActiveProvider()),legacy=ActiveProvider()==FGProvider::DLSSG;
     static bool useDlssgBridge=!Cfg().nativeDLSSGBackend;
-    const bool wantNativeDLSSG=!useDlssgBridge && !Cfg().experimentalRTX20 && !IsRtx30Graphics();
+    const bool wantNativeDLSSG=!useDlssgBridge && !Cfg().experimentalRTX20;
     auto providerAt=[&](int index){return index==1?FGProvider::XeSS:index==2?FGProvider::FSR3:index==3?FGProvider::ANR:(wantNativeDLSSG?FGProvider::DLSSG:FGProvider::DLSSGBridge);};
     const int currentProvider=xess?1:fsr?2:anr?3:0;int selection=!enabled?4:nextProvider;
     // Native DLSS-G, native FSR FG, and native ANR FG own the game's Vulkan device from startup.
@@ -706,7 +706,7 @@ void MenuBuildUI(){
         SaveStabilityOption("XeSSTensorCores",tensorEnabled);
       if(tensorEnabled!=Cfg().xessTensorCores)SmallNote("Restart the game to apply XeFG Tensor Cores.");
     }
-    if(nextProvider==0 && !OnlyAmdGraphics() && !IsGtxGraphics() && !Cfg().experimentalRTX20 && !IsRtx30Graphics()){
+    if(nextProvider==0 && !OnlyAmdGraphics() && !IsGtxGraphics() && !Cfg().experimentalRTX20){
       if(ImGui::Checkbox("Use DX12 Bridge for DLSS-G",&useDlssgBridge)){
         SaveDLSSGBackend(!useDlssgBridge);
         SaveNextProvider(useDlssgBridge?FGProvider::DLSSGBridge:FGProvider::DLSSG);
@@ -815,10 +815,10 @@ void MenuBuildUI(){
       static PresetSelection presetSelection(ReadDLSSGPreset());
       presetSelection.Applied(Rt().appliedPreset.load());
       int requestedPreset=presetSelection.Saved();
-      const char* presetChoices[]={"NVIDIA profile / default","Preset A (Quality)","Preset B","Preset C (Fast / Lite)"};
+      const char* presetChoices[]={"NVIDIA profile / default","Preset A","Preset B (Quality)","Preset C (Fast / Lite)"};
       ImGui::SetNextItemWidth((std::min)(310*menuScale,ImGui::GetContentRegionAvail().x*.68f));
       if(ImGui::Combo("Preset",&requestedPreset,presetChoices,4)){SaveDLSSGPreset(requestedPreset);presetSelection.Save(requestedPreset);}
-      if(ImGui::IsItemHovered())ImGui::SetTooltip("Preset A gives the cleanest foliage, wires and screen edges.\nPreset C (FG Lite) trades foliage/edge quality for lower GPU overhead.");
+      if(ImGui::IsItemHovered())ImGui::SetTooltip("Preset B gives the highest visual quality for foliage, wires and screen edges.\nPreset C (FG Lite) trades foliage/edge quality for lower GPU overhead.");
       if(presetSelection.Pending()){ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(1.f,.76f,.3f,1.f));ImGui::TextWrapped(TuringUnlock040LoadedPreset()>=0?"Preset saved. Restart the game to apply this preset.":"Preset saved. Restart FG below to apply; confirm effective preset in the feedback below.");ImGui::PopStyleColor();}
     }
     const int modeCount=fsr?1:int((std::min)(xess?3u:IsDX12Bridge(Cfg().provider)?32u:5u,(std::max)(1u,maximum.load())));

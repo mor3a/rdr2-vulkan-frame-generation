@@ -102,7 +102,6 @@ struct BridgeTimings {Samples acquireRetire,sleep,uploadRetire,tagCPU,presentCPU
 BridgeTimings timings;
 uint32_t timingReportsLeft=3;
 float bridgeFrameMsEma=16.667f;
-bool bridgeLowFpsCameraActive=false;
 template<class T>T Fn(const char* name){return gd?(T)gd(device,name):nullptr;}
 VKAPI_ATTR VkResult VKAPI_CALL CreatePool(VkDevice d,const VkCommandPoolCreateInfo* ci,const VkAllocationCallbacks* a,VkCommandPool* out){
  std::lock_guard<std::recursive_mutex> guard(lock);auto result=Fn<PFN_vkCreateCommandPool>("vkCreateCommandPool")(d,ci,a,out);
@@ -206,7 +205,7 @@ void DestroyInput(Input& in){
 void DestroyInputs(){
  resumeHistory={};ResetFrameCameraHistory();
  inputDimensions={};
- presentedDimensions={};timings={};timingReportsLeft=3;bridgeFrameMsEma=16.667f;bridgeLowFpsCameraActive=false;
+ presentedDimensions={};timings={};timingReportsLeft=3;bridgeFrameMsEma=16.667f;
  for(auto& in:inputs)DestroyInput(in);
 }
 void DestroyFrameCopies(Chain& c){
@@ -632,22 +631,9 @@ bool XessPrepare(VkCommandBuffer cmd,VkImage depthImage,VkImage motionImage,uint
  in.slConstants.depthInverted=sl::Boolean::eTrue;in.slConstants.cameraMotionIncluded=sl::Boolean::eTrue;
  in.slConstants.motionVectors3D=sl::Boolean::eFalse;in.slConstants.motionVectorsJittered=sl::Boolean::eFalse;
  in.slConstants.minRelativeLinearDepthObjectSeparation=EffectiveDepthSeparation(Rt().depthSeparation.load(std::memory_order_relaxed),bridgeFrameMsEma);
- if(sdk.IsDLSS()){
-  const bool lowFpsActive=ShouldRunDerivedCamera(Cfg().cameraSource,Cfg().cameraAudit,bridgeFrameMsEma,bridgeLowFpsCameraActive);
-  if(lowFpsActive!=bridgeLowFpsCameraActive){
-   bridgeLowFpsCameraActive=lowFpsActive;
-   if(Cfg().cameraSource==CameraSource::Neutral){
-    Log("Low-FPS DLSS-G bridge stability: derived camera motion %s (rendered=%.1fms / %.1f FPS)",
-        lowFpsActive?"ENABLED":"DISABLED",bridgeFrameMsEma,bridgeFrameMsEma>0.f?(1000.f/bridgeFrameMsEma):0.f);
-   }
-  }
- }
  in.cameraToken=uint32_t(inputSerial+1);
  if(!PrepareFrameCamera(in.cameraToken,in.slConstants,float(chain->extent.width)/chain->extent.height,true,in.slConstants.reset==sl::Boolean::eTrue))return false;
- if((sdk.IsDLSS() && bridgeLowFpsCameraActive) || Cfg().cameraSource==CameraSource::Derived || Cfg().cameraAudit){
-  if(!RecordRenderReprojection(cmd,in.cameraToken,depthImage,ds.format,motionImage,ms.format,dw,dh,ds.layout,ms.layout,in.slConstants,depthOrigin.x,depthOrigin.y,motionOrigin.x,motionOrigin.y))
-   CancelRenderReprojection(in.cameraToken);
- }
+ if(Cfg().cameraSource==CameraSource::Derived || Cfg().cameraAudit)RecordRenderReprojection(cmd,in.cameraToken,depthImage,ds.format,motionImage,ms.format,dw,dh,ds.layout,ms.layout,in.slConstants,depthOrigin.x,depthOrigin.y,motionOrigin.x,motionOrigin.y);
  in.flags=flags;in.recorded=in.valid=true;in.submitted=false;in.commands.clear();in.commands.insert(cmd);in.order=++inputSerial;
  in.epoch=0;for(auto& f:chain->frames)if(f.acquired)in.epoch=(std::max)(in.epoch,f.epoch);
  // Submit markers belong to the queue boundary, never command recording.
@@ -854,16 +840,7 @@ VkResult XessPresent(VkQueue q,const VkPresentInfoKHR* pi){
  if(generate){
   ResolveFrameCamera(in->cameraToken,in->slConstants);
   if(resumeHistory.NeedsReset(f.epoch) || presentedDimensions.Changed(in->dw,in->dh)){in->constants.resetHistory=1;in->slConstants.reset=sl::Boolean::eTrue;}
-  if(sdk.IsDLSS()){
-   if(Cfg().cameraSource==CameraSource::Derived || bridgeLowFpsCameraActive){
-    const bool applied=ApplyLatestCameraMotion(in->cameraToken,in->slConstants);
-    SetDerivedFrameResult(in->cameraToken,applied);
-   }else if(Cfg().cameraAudit){
-    const auto unchanged=in->slConstants;
-    (void)ResolveRenderReprojection(in->cameraToken,in->slConstants,true);
-    in->slConstants=unchanged;
-   }
-  }else if(Cfg().cameraSource==CameraSource::Derived || Cfg().cameraAudit){
+  if(Cfg().cameraSource==CameraSource::Derived || Cfg().cameraAudit){
    const auto unchanged=in->slConstants;
    const bool fit=ResolveRenderReprojection(in->cameraToken,in->slConstants,Cfg().cameraSource!=CameraSource::Derived);
    if(Cfg().cameraSource==CameraSource::Derived){if(!fit)in->slConstants=unchanged;SetDerivedFrameResult(in->cameraToken,fit);}else in->slConstants=unchanged;

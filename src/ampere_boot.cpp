@@ -128,7 +128,7 @@ bool LoadAmpereUnlock(){
   wchar_t* slash=wcsrchr(path,L'\\');if(!slash){AcquireSRWLockExclusive(&g_lock);g_unlock=failedState;ReleaseSRWLockExclusive(&g_lock);return ada;}*(slash+1)=0;
   wchar_t full[MAX_PATH]{};swprintf(full,MAX_PATH,L"%sRDR2VulkanFG\\Ampere\\RTX40MFGCore.dll",path);
   if(GetFileAttributesW(full)==INVALID_FILE_ATTRIBUTES)swprintf(full,MAX_PATH,L"%sRDR2VulkanFG\\Core\\RTX40MFGCore.dll",path);
-  if(turing || ampere){
+  if(turing || (ampere && IsDX12Bridge(Cfg().provider))){
     wchar_t directory[MAX_PATH]{};swprintf(directory,MAX_PATH,L"%sRDR2VulkanFG\\Core\\RTX20",path);
     char error[320]{};
     ready=LoadTuringUnlock040(directory,error,sizeof(error),unsigned(ReadDLSSGPreset()));

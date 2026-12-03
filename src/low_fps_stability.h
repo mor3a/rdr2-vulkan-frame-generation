@@ -16,12 +16,9 @@ inline float EffectiveDepthSeparation(float userDepthSep, float frameMs) {
 }
 
 inline bool ShouldRunDerivedCamera(CameraSource source, bool audit, float frameMs, bool currentlyActive) {
-  if (source == CameraSource::Derived || audit) return true;
-  if (source == CameraSource::Sampled) return false;
-  // CameraSource::Neutral: auto-enable non-blocking derived camera motion below ~45 FPS
-  // with hysteresis keeping it active below ~55 FPS, turning off cleanly at high FPS.
-  if (currentlyActive) return frameMs > 18.0f;
-  return frameMs >= 22.0f;
+  (void)frameMs;
+  (void)currentlyActive;
+  return source == CameraSource::Derived || audit;
 }
 
 } // namespace fgvk
