@@ -121,7 +121,21 @@ void LogInit() {
   snprintf(g_path, sizeof(g_path), "%sRDR2VulkanFG.log", exe);
   char previous[MAX_PATH]{};snprintf(previous,sizeof(previous),"%sRDR2VulkanFG.previous.log",exe);
   MoveFileExA(g_path,previous,MOVEFILE_REPLACE_EXISTING);
-  FILE* f=nullptr; if (fopen_s(&f,g_path,"w")==0 && f){ fprintf(f,"fgvk log start; pid=%lu; architecture=x64; diagnostic schema=5; %s\n",GetCurrentProcessId(),kModVersion); fclose(f);}
+  FILE* f=nullptr;
+  if (fopen_s(&f,g_path,"w")!=0 || !f){
+    char localApp[MAX_PATH]{};
+    DWORD len=GetEnvironmentVariableA("LOCALAPPDATA",localApp,sizeof(localApp));
+    if(len>0 && len<sizeof(localApp)-48){
+      char fallbackDir[MAX_PATH]{};
+      snprintf(fallbackDir,sizeof(fallbackDir),"%s\\RDR2VulkanFG",localApp);
+      CreateDirectoryA(fallbackDir,nullptr);
+      snprintf(g_path,sizeof(g_path),"%s\\RDR2VulkanFG.log",fallbackDir);
+      snprintf(previous,sizeof(previous),"%s\\RDR2VulkanFG.previous.log",fallbackDir);
+      MoveFileExA(g_path,previous,MOVEFILE_REPLACE_EXISTING);
+      fopen_s(&f,g_path,"w");
+    }
+  }
+  if (f){ fprintf(f,"fgvk log start; pid=%lu; architecture=x64; diagnostic schema=5; %s\n",GetCurrentProcessId(),kModVersion); fclose(f);}
 }
 bool DebugLoggingEnabled(){return debugEnabled.load(std::memory_order_relaxed);}
 void SetDebugLogging(bool enabled){

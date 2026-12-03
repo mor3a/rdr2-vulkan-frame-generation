@@ -263,10 +263,49 @@ bool PollHotkeys(){
   UpdateMenuRuntime(g_rt.fgUserOff,g_rt.frames);return changed;
 }
 
+static bool g_iniUsingFallback=false;
+static bool IsGameIniWritable(const char* gameDir, const char* gameIni){
+  if(GetFileAttributesA(gameIni)!=INVALID_FILE_ATTRIBUTES){
+    HANDLE h=CreateFileA(gameIni,FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(h!=INVALID_HANDLE_VALUE){CloseHandle(h);return true;}
+    return false;
+  }
+  char probe[MAX_PATH]{};
+  snprintf(probe,sizeof(probe),"%s.fgvk_write_test",gameDir);
+  HANDLE h=CreateFileA(probe,GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_HIDDEN|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+  if(h!=INVALID_HANDLE_VALUE){CloseHandle(h);return true;}
+  return false;
+}
 static void IniPath(char* out, size_t n){
-  HMODULE self{}; GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCSTR)&IniPath,&self);
-  char p[MAX_PATH]{}; GetModuleFileNameA(self,p,MAX_PATH); char* s=strrchr(p,'\\'); if(s) *(s+1)=0;
-  snprintf(out,n,"%sRDR2VulkanFG.ini",p);
+  static std::once_flag once;
+  static char cachedPath[MAX_PATH]{};
+  std::call_once(once,[](){
+    HMODULE self{}; GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCSTR)&IniPath,&self);
+    char dir[MAX_PATH]{}; GetModuleFileNameA(self,dir,MAX_PATH); char* s=strrchr(dir,'\\'); if(s) *(s+1)=0;
+    char gameIni[MAX_PATH]{};
+    snprintf(gameIni,sizeof(gameIni),"%sRDR2VulkanFG.ini",dir);
+    if(IsGameIniWritable(dir,gameIni)){
+      snprintf(cachedPath,sizeof(cachedPath),"%s",gameIni);
+      return;
+    }
+    char localApp[MAX_PATH]{};
+    DWORD len=GetEnvironmentVariableA("LOCALAPPDATA",localApp,sizeof(localApp));
+    if(len>0 && len<sizeof(localApp)-40){
+      char fallbackDir[MAX_PATH]{}, fallbackIni[MAX_PATH]{};
+      snprintf(fallbackDir,sizeof(fallbackDir),"%s\\RDR2VulkanFG",localApp);
+      CreateDirectoryA(fallbackDir,nullptr);
+      snprintf(fallbackIni,sizeof(fallbackIni),"%s\\RDR2VulkanFG.ini",fallbackDir);
+      if(GetFileAttributesA(fallbackIni)==INVALID_FILE_ATTRIBUTES &&
+         GetFileAttributesA(gameIni)!=INVALID_FILE_ATTRIBUTES){
+        CopyFileA(gameIni,fallbackIni,TRUE);
+      }
+      snprintf(cachedPath,sizeof(cachedPath),"%s",fallbackIni);
+      g_iniUsingFallback=true;
+      return;
+    }
+    snprintf(cachedPath,sizeof(cachedPath),"%s",gameIni);
+  });
+  snprintf(out,n,"%s",cachedPath);
 }
 
 static void WriteDefaults(const char* path){
@@ -463,6 +502,7 @@ bool IsGtxGraphics(){
 }
 void LoadConfig(){
   char path[MAX_PATH]; IniPath(path,sizeof(path));
+  if(g_iniUsingFallback) Log("Config: game folder is read-only; using %s", path);
   probeRequested=GetPrivateProfileIntA("fgvk","BenchmarkFG",0,path)!=0;
   if(GetFileAttributesA(path)==INVALID_FILE_ATTRIBUTES) WriteDefaults(path);
   else if(int was = MigrateIni(path); was < kIniVersion)
