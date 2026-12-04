@@ -420,8 +420,6 @@ struct GpuInventory {
   bool amd=false;
   bool nvidia=false;
   bool rtx=false;
-  bool rtx30=false;
-  bool rtx40Plus=false;
   bool enumerated=false;
 };
 // Enumerate active display adapters from HKLM\HARDWARE\DEVICEMAP\VIDEO (pure registry
@@ -467,8 +465,6 @@ static GpuInventory ProbePciDisplayAdapters(){
               inv.nvidia=true;
               auto checkWide=[&](const wchar_t* s){
                 if(ContainsWideI(s,L"RTX"))inv.rtx=true;
-                if(ContainsWideI(s,L"RTX 30"))inv.rtx30=true;
-                if(ContainsWideI(s,L"RTX 40") || ContainsWideI(s,L"RTX 50"))inv.rtx40Plus=true;
               };
               wchar_t desc[256]{};
               if(ReadRegWideText(adapterKey,L"DriverDesc",desc,256))checkWide(desc);
@@ -487,8 +483,6 @@ static GpuInventory ProbePciDisplayAdapters(){
         if(strstr(device.DeviceID,"VEN_10DE")){
           inv.nvidia=true;
           if(ContainsAsciiI(device.DeviceString,"RTX"))inv.rtx=true;
-          if(ContainsAsciiI(device.DeviceString,"RTX 30"))inv.rtx30=true;
-          if(ContainsAsciiI(device.DeviceString,"RTX 40") || ContainsAsciiI(device.DeviceString,"RTX 50"))inv.rtx40Plus=true;
         }
         if(strstr(device.DeviceID,"VEN_1002"))inv.amd=true;
         device=DISPLAY_DEVICEA{};device.cb=sizeof(device);
@@ -508,11 +502,6 @@ bool IsGtxGraphics(){
   if(SimulateAmd())return false;
   const auto g=ProbePciDisplayAdapters();
   return g.nvidia && !g.rtx;
-}
-bool IsRtx30Graphics(){
-  if(SimulateAmd())return false;
-  const auto g=ProbePciDisplayAdapters();
-  return g.nvidia && g.rtx30 && !g.rtx40Plus;
 }
 void LoadConfig(){
   char path[MAX_PATH]; IniPath(path,sizeof(path));

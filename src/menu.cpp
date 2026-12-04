@@ -906,10 +906,6 @@ void MenuBuildUI(){
         if(ImGui::Checkbox("DLSS-G HUD protection (HUD-less)",&hudProtection))SaveStabilityOption("NativeHUDProtection",hudProtection);
         if(ImGui::IsItemHovered())ImGui::SetTooltip("Sends a pre-HUD snapshot to DLSS-G to keep HUD sharp.\nDisable if screen corners or parts of the image look stuck at base FPS (requires game restart).");
         if(hudProtection!=Cfg().nativeHudProtection)SmallNote("Restart the game to apply the HUD protection setting.");
-        float mvecTest=MvecTestScale();
-        ImGui::SetNextItemWidth(160*menuScale);
-        if(ImGui::SliderFloat("Motion scale test",&mvecTest,.25f,3.f,"%.2f"))SetMvecTestScale(mvecTest);
-        if(ImGui::IsItemHovered())ImGui::SetTooltip("Diagnostic. Changes only the motion strength sent to frame generation. Applies live.\nNormal value: 1.00.");
         bool pacing=Rt().presentPacing;
         if(ImGui::Checkbox("Frame pacing for 3x and above",&pacing)){Rt().presentPacing=pacing;SaveExperimentSetting("PresentPacing",pacing?"1":"0");}
         if(ImGui::IsItemHovered())ImGui::SetTooltip("Waits for GPU frame work before PresentStart on Native DLSS-G.\nRecommended ON on laptops/GPU-bound systems to smooth 2x/3x/4x pacing. Applies live.");
