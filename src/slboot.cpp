@@ -194,8 +194,16 @@ static bool EnsureSlInit(sl::RenderAPI api=sl::RenderAPI::eVulkan){
   // reports "nvngx_dlss.dll doesn't exist in any of the search paths", the game's DLSS never
   // starts, and there is nothing for frame generation to attach to (12:30 run).
   static const wchar_t* s_pluginPaths[2];
-  if(s_slDir[0]){ s_pluginPaths[0] = s_slDir; s_pluginPaths[1] = s_logDir; p.pathsToPlugins = s_pluginPaths; p.numPathsToPlugins = 2;
-    Log("Streamline plugin path: %S ; NGX also searches %S", s_slDir, s_logDir); }
+  if(s_slDir[0]){
+    AddDllDirectory(s_slDir);
+    if(api==sl::RenderAPI::eVulkan){
+      wchar_t latencyPath[MAX_PATH]{};
+      swprintf(latencyPath,MAX_PATH,L"%s\\NvLowLatencyVk.dll",s_slDir);
+      LoadLibraryExW(latencyPath,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
+    s_pluginPaths[0] = s_slDir; s_pluginPaths[1] = s_logDir; p.pathsToPlugins = s_pluginPaths; p.numPathsToPlugins = 2;
+    Log("Streamline plugin path: %S ; NGX also searches %S", s_slDir, s_logDir);
+  }
 
   sl::Result r = p_slInit(p, sl::kSDKVersion);
   Log("slInit -> %d", (int)r);

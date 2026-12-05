@@ -2,7 +2,7 @@
 #include <string>
 #include <vector>
 namespace fgvk {
-inline constexpr const char* kModVersion="2.3NR";
+inline constexpr const char* kModVersion="2.4NR";
 // Detailed diagnostics are controlled by the INI DebugLogging option.
 inline bool IsBetaBuild(){ const char* v=kModVersion; for(const char* p=v; *p; ++p){ if(p[0]=='b'&&p[1]=='e'&&p[2]=='t'&&p[3]=='a') return true; } return false; }
 enum class UpdateState { NotStarted, NotConfigured, Checking, Current, Available, Unavailable };

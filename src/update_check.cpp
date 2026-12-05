@@ -58,7 +58,7 @@ struct InternetHandle {HINTERNET h{};~InternetHandle(){if(h){if(auto fn=GetWinHt
 static bool FetchManifest(UpdateManifest& out){
   const auto& http=GetWinHttp();
   if(!http.ready())return false;
-  InternetHandle session{http.open(L"RDR2VulkanFG/2.3NR",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0)};
+  InternetHandle session{http.open(L"RDR2VulkanFG/2.4NR",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0)};
   // Some networks answer the AAAA query for nexusmods.com only after ~12 s; a 10 s resolve limit timed out (12002).
   if(!session.h || !http.setTimeouts(session.h,30000,10000,15000,20000))return false;
   InternetHandle connection{http.connect(session.h,L"api.nexusmods.com",INTERNET_DEFAULT_HTTPS_PORT,0)};if(!connection.h)return false;
@@ -83,7 +83,7 @@ static ChangelogSnapshot changelog;
 static bool PostGraphQL(const char* query,std::string& body,size_t limit){
   const auto& http=GetWinHttp();
   if(!http.ready())return false;
-  InternetHandle session{http.open(L"RDR2VulkanFG/2.3NR",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0)};
+  InternetHandle session{http.open(L"RDR2VulkanFG/2.4NR",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0)};
   if(!session.h || !http.setTimeouts(session.h,30000,10000,15000,20000))return false;
   InternetHandle connection{http.connect(session.h,L"api.nexusmods.com",INTERNET_DEFAULT_HTTPS_PORT,0)};if(!connection.h)return false;
   InternetHandle request{http.openRequest(connection.h,L"POST",L"/v2/graphql",nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE)};if(!request.h)return false;

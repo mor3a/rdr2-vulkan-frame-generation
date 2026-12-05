@@ -451,9 +451,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_CreateDevice(
   if(frameGenerationAvailable && IsDX12Bridge(Cfg().provider) && XessPlanDevice(gInstance,pd,ci,planned,o_GIPA))selected=&planned;
   else if(frameGenerationAvailable && IsNativeFsr(Cfg().provider)){Reentry guard;if(FsrPlanDevice(gInstance,pd,ci,planned))selected=&planned;else frameGenerationAvailable=false;}
   else if(frameGenerationAvailable && IsNativeAnr(Cfg().provider)){Reentry guard;if(AnrPlanDevice(gInstance,pd,ci,planned))selected=&planned;else frameGenerationAvailable=false;}
+  auto hasDlssNrDllBesideGame=[](){
+  wchar_t path[MAX_PATH]{};
+  if(!GetModuleFileNameW(nullptr,path,MAX_PATH))return false;
+  wchar_t* slash=wcsrchr(path,L'\\');
+  if(!slash)return false;
+  wcscpy_s(slash+1,MAX_PATH-(slash+1-path),L"nvngx_dlssnr.dll");
+  return GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES;
+};
   const VkDeviceCreateInfo* providerSelected=selected;
   VkDeviceCreateInfo dlssNrPlanned{};
-  if(!SimulateAmd() && !OnlyAmdGraphics() && !IsGtxGraphics()){
+  if(!SimulateAmd() && !OnlyAmdGraphics() && !IsGtxGraphics() && hasDlssNrDllBesideGame()){
     Reentry guard;
     if(DlssNrPlanDevice(gInstance,pd,selected,dlssNrPlanned,o_GIPA))selected=&dlssNrPlanned;
   }
